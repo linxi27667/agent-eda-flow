@@ -1,94 +1,189 @@
 {
   "ok": true,
-  "generator": "agent-eda-flow v2.0.0",
-  "title": "IndCtrl-F407-4G",
-  "mcu": "STM32F407ZET6",
-  "layers": 4,
-  "components": 454,
-  "nets": 249,
-  "tracks": 3030,
-  "vias": 1020,
-  "pours": 17,
-  "board_mm": [
-    160.02,
-    120.02
-  ],
-  "spec_sha256": "",
-  "signoff_passed": true,
-  "screenshots": [
+  "generator": "agent-eda-flow v2.0.0 (Wave 7.6.1)",
+  "milestone": "Wave 7.6.1",
+  "protocol_version": "2.0.0",
+  "companion_extension_version": "4.0.0",
+  "mcp_tools": 47,
+  "schema_validation": {
+    "openai": 47,
+    "anthropic": 47,
+    "gemini": 47,
+    "violations": 0
+  },
+  "golden_calibration": {
+    "boards": 9,
+    "anchor": "Candis-ESP32S31",
+    "regression_delta": 0,
+    "solderability_errors": 0,
+    "solder_shadow_warnings": 0
+  },
+  "palette_standard": {
+    "source": "Candis-ESP32S31",
+    "gnd_special_color": null,
+    "max_highlight_classes": 4,
+    "classes": [
+      { "hex": "#00FF00", "role_zh": "高速差分 / 开尔文采样", "role_en": "High-Speed Diff / Kelvin Sense" },
+      { "hex": "#FFFF00", "role_zh": "射频微带 / 开关 SW 节点", "role_en": "RF Feed / Buck SW Node" },
+      { "hex": "#FF9900", "role_zh": "主功率电源轨", "role_en": "Primary Power Rails" },
+      { "hex": "#00D4FF", "role_zh": "3V3 逻辑供电轨", "role_en": "3V3 Logic Rail" }
+    ]
+  },
+  "boards": [
     {
-      "rel": "assets/shots/pcb.png",
-      "name": "pcb.png",
-      "title_zh": "IndCtrl-F407-4G 嘉立创专业版 4 层 PCB 实机铺铜视图",
-      "title_en": "IndCtrl-F407-4G EasyEDA Pro Native Filled PCB View",
-      "human": "516.9 KB"
+      "slug": "coreh7-sdram-rf-6l",
+      "title": "CoreH7-SDRAM-RF 6L",
+      "subtitle_zh": "STM32H743 + 背面 32MB SDRAM + SX1262 LoRa 旗舰板",
+      "subtitle_en": "STM32H743 + Backside 32MB SDRAM + SX1262 LoRa Flagship",
+      "mcu": "STM32H743IIT6 (LQFP176)",
+      "stackup": "JLC06161H-3313",
+      "layers": 6,
+      "board_mm": [72.0, 50.0],
+      "components": 116,
+      "nets_routed": "134/134",
+      "tracks": 1126,
+      "vias": 596,
+      "gnd_vias": 168,
+      "pours_rebuilt": "5/5",
+      "dead_islands": 0,
+      "native_sch_drc": "0 fatal / 0 err (3 info)",
+      "native_pcb_drc": "0",
+      "solderability": "0E / 0W",
+      "solder_shadow": 0,
+      "lvs_status": "PASS (6L RS-274X, 116/116, 615 drills)",
+      "review_3d": "VERIFIED",
+      "highlights_zh": "背面 TSOP-54 32MB SDRAM + W25Q128 QSPI、SX1262 50Ω SMA、双 CAN-FD、USB-C、40P RGB565；同期实录 3 段 2560×1600 双屏真机演示。",
+      "highlights_en": "Backside TSOP-54 32MB SDRAM + W25Q128 QSPI, SX1262 50Ω SMA, dual CAN-FD, USB-C, 40P RGB565; captured with 3 synchronized 2560×1600 dual-screen live recordings.",
+      "boundary_zh": "离线 P18 保留 1 条分立 RX 匹配对告警（USB 差分耦合 86.4% PASS）；P20 余 6 处 EPAD off_45 / 2 staircase / 5 detour；尚未进行 VNA 与回板实测。",
+      "boundary_en": "Offline P18 flags 1 discrete RX matching warning (USB diff 86.4% PASS); P20 reports 6 EPAD off_45 / 2 staircase / 5 detour; VNA and bring-up pending.",
+      "views": [
+        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/coreh7_3d_iso.jpg", "bytes": 245689, "human": "239.9 KB", "w": 1400, "h": 917 },
+        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/coreh7_3d_top.jpg", "bytes": 322499, "human": "314.9 KB", "w": 1400, "h": 870 },
+        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/coreh7_3d_bottom.jpg", "bytes": 194965, "human": "190.4 KB", "w": 1400, "h": 670 },
+        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/coreh7_2d.png", "bytes": 319613, "human": "312.1 KB", "w": 1109, "h": 915 }
+      ]
     },
     {
-      "rel": "assets/shots/sch_01.png",
-      "name": "sch_01.png",
-      "title_zh": "视图：01_L1_Top_Copper",
-      "title_en": "View: 01_L1_Top_Copper",
-      "human": "215.8 KB"
+      "slug": "esp32p4-c6-media-6l-v3",
+      "title": "ESP32-P4+C6 Media 6L v3",
+      "subtitle_zh": "多媒体双核 + 11 对高速差分 + Wave 7.6 护栏满铺铜终极版",
+      "subtitle_en": "Dual-SoC Media Board + 11 HS Diff Pairs + Guarded Outer GND Pour",
+      "mcu": "ESP32-P4 + ESP32-C6",
+      "stackup": "6L HS Diff + Guarded GND",
+      "layers": 6,
+      "board_mm": [76.0, 52.0],
+      "components": 225,
+      "nets_routed": "171/171 (100%)",
+      "tracks": null,
+      "vias": null,
+      "gnd_vias": 300,
+      "pours_rebuilt": "7/7",
+      "dead_islands": 0,
+      "native_sch_drc": "0 / 0 / 0",
+      "native_pcb_drc": "0",
+      "solderability": "0E / 0W",
+      "solder_shadow": 0,
+      "lvs_status": "PASS (6L RS-274X full, 0E/0W/0B, Gerber 770.9 KB)",
+      "review_3d": "VERIFIED",
+      "highlights_zh": "11 对高速差分（MIPI/USB/ETH，P18=0E/0W，均耦 78.3%）；7/7 护栏外层 GND 铺铜 0 死铜 / 0 碎铜 / 0 孤岛；v3 将 C76 移离 RJ45 铁壳实现 shadow=0。",
+      "highlights_en": "11 HS diff pairs (MIPI/USB/ETH, P18=0E/0W, 78.3% avg coupling); 7/7 guarded outer GND pours with 0 dead/slivers/unstitched; v3 relocates C76 off RJ45 shield for shadow=0.",
+      "boundary_zh": "离线与真机双零通过，已导出 Gerber.zip (770.9 KB) / BOM / CPL；待打样回板测试。",
+      "boundary_en": "Passed offline and native dual-zero checks with Gerber.zip (770.9 KB) / BOM / CPL exported; physical fab bring-up pending.",
+      "views": [
+        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/esp32p4_3d_iso.jpg", "bytes": 318903, "human": "311.4 KB", "w": 1400, "h": 1154 },
+        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/esp32p4_3d_top.jpg", "bytes": 350263, "human": "342.1 KB", "w": 1400, "h": 1032 },
+        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/esp32p4_3d_bottom.jpg", "bytes": 339674, "human": "331.7 KB", "w": 1400, "h": 845 },
+        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/esp32p4_2d.png", "bytes": 226502, "human": "221.2 KB", "w": 737, "h": 608 },
+        { "id": "pour", "label_zh": "L1 护栏铺铜", "label_en": "L1 Guarded Pour", "rel": "assets/showcase_v761/esp32p4_guarded_pour.jpg", "bytes": 356511, "human": "348.2 KB", "w": 1400, "h": 980 }
+      ]
     },
     {
-      "rel": "assets/shots/sch_02.png",
-      "name": "sch_02.png",
-      "title_zh": "视图：02_L2_Inner1_GND",
-      "title_en": "View: 02_L2_Inner1_GND",
-      "human": "121.8 KB"
+      "slug": "pocketedge-s3-mini-v2",
+      "title": "PocketEdge-S3-Mini v2 candis",
+      "subtitle_zh": "40×30mm 双面 0201 无线 AI 语音终端（±135° RF Y 型切换）",
+      "subtitle_en": "40×30mm Dual-Sided 0201 AI Voice Terminal (±135° RF Y-Switch)",
+      "mcu": "ESP32-S3",
+      "stackup": "JLC06161H-3313",
+      "layers": 6,
+      "board_mm": [40.0, 30.0],
+      "components": 88,
+      "nets_routed": "100%",
+      "tracks": null,
+      "vias": null,
+      "gnd_vias": 28,
+      "pours_rebuilt": "5/5",
+      "dead_islands": 0,
+      "native_sch_drc": "0 / 0 / 0",
+      "native_pcb_drc": "0",
+      "solderability": "0E / 0W",
+      "solder_shadow": 0,
+      "lvs_status": "PASS (lvs_error_count=0, 88/88, 6/6 Cu, 329 drills)",
+      "review_3d": "VERIFIED",
+      "highlights_zh": "含 57 颗 0201 器件；2.4GHz 陶瓷天线 + IPEX ±135° Y 型切换、全 6 层净空双排地孔围栏；Candis 克制 4 色（GND=null，16 条关键网高亮）。",
+      "highlights_en": "Includes 57×0201 passives; 2.4GHz ceramic antenna + IPEX ±135° Y-switch with full 6L keepout & perimeter GND via fence; Candis 4-color palette (GND=null, 16 key nets).",
+      "boundary_zh": "离线 eprj3 提示 38 个故意未标 NC 的悬空引脚与 FILL_VBUS_PROT_IN_L1 说明；真机原生双零与 6L 实铜 LVS 均 0 错误。",
+      "boundary_en": "Offline eprj3 flags 38 intentionally unmarked NC pins and a FILL_VBUS_PROT_IN_L1 note; native dual-zero DRC and 6L copper LVS report 0 errors.",
+      "views": [
+        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/pocketedge_3d_iso.jpg", "bytes": 235339, "human": "229.8 KB", "w": 1400, "h": 931 },
+        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/pocketedge_3d_top.jpg", "bytes": 329552, "human": "321.8 KB", "w": 1297, "h": 1003 },
+        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/pocketedge_3d_bottom.jpg", "bytes": 205240, "human": "200.4 KB", "w": 1327, "h": 751 },
+        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/pocketedge_2d.png", "bytes": 179064, "human": "174.9 KB", "w": 737, "h": 608 }
+      ]
     },
     {
-      "rel": "assets/shots/sch_03.png",
-      "name": "sch_03.png",
-      "title_zh": "视图：03_L3_Inner2_PWR",
-      "title_en": "View: 03_L3_Inner2_PWR",
-      "human": "135.7 KB"
-    },
-    {
-      "rel": "assets/shots/sch_04.png",
-      "name": "sch_04.png",
-      "title_zh": "视图：04_L4_Bottom_Copper",
-      "title_en": "View: 04_L4_Bottom_Copper",
-      "human": "152.9 KB"
-    },
-    {
-      "rel": "assets/shots/sch_05.png",
-      "name": "sch_05.png",
-      "title_zh": "视图：05_EasyEDA_Pro_Live_Canvas",
-      "title_en": "View: 05_EasyEDA_Pro_Live_Canvas",
-      "human": "381.4 KB"
+      "slug": "minipsu-pd65-4l",
+      "title": "MiniPSU-PD65 4L",
+      "subtitle_zh": "65W USB-C PD + 双同步 Buck 实心 FILL 功率铜块数控电源",
+      "subtitle_en": "65W USB-C PD + Dual Buck with Solid FILL Power Blocks",
+      "mcu": "STM32 + TPS54560 / MP2451",
+      "stackup": "JLC04161H-7628",
+      "layers": 4,
+      "board_mm": [68.0, 46.0],
+      "components": 99,
+      "nets_routed": "56/56",
+      "tracks": 507,
+      "vias": 198,
+      "gnd_vias": null,
+      "pours_rebuilt": "8/8",
+      "dead_islands": 0,
+      "native_sch_drc": "UNMEASURED (19 NC marks pending)",
+      "native_pcb_drc": "0 conn / 4 dup-M3-hole hints",
+      "solderability": "0E / 0W",
+      "solder_shadow": 0,
+      "lvs_status": "PASS (4L RS-274X, 99/99, Gerber 249.5 KB)",
+      "review_3d": "VERIFIED",
+      "highlights_zh": "11 块实心 FILL 大电流功率铜块 + Amass XT30 输出接口；P21=0E/0W、solderability=0E/0W、shadow=0、pcb-audit=0E/5W、dead_islands=0、3D VERIFIED。",
+      "highlights_en": "11 solid FILL power copper blocks + Amass XT30 output; P21=0E/0W, solderability=0E/0W, shadow=0, pcb-audit=0E/5W, dead_islands=0, 3D VERIFIED.",
+      "boundary_zh": "诚实标注：cp4_verify.json 报告 4 条 layerId:12 M3 cutout 重复 Hole otherClearance 提示（物理四角各 1 孔，GKO/3D 已核实），且上游原理图 sch/s5 仍余 19 脚未显式标 NC。",
+      "boundary_en": "Honest note: cp4_verify.json logs 4 duplicate layerId:12 M3 cutout Hole otherClearance hints (4 physical corner holes verified in GKO/3D); upstream sch/s5 has 19 unmarked NC pins.",
+      "views": [
+        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/minipsu_3d_iso.jpg", "bytes": 326020, "human": "318.4 KB", "w": 1400, "h": 995 },
+        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/minipsu_3d_top.jpg", "bytes": 324775, "human": "317.2 KB", "w": 1400, "h": 907 },
+        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/minipsu_3d_bottom.jpg", "bytes": 177528, "human": "173.4 KB", "w": 1400, "h": 716 },
+        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/minipsu_2d.png", "bytes": 156237, "human": "152.6 KB", "w": 737, "h": 608 }
+      ]
     }
   ],
-  "downloads": [
+  "baseline_and_stresstest": [
     {
-      "name": "board_pins.h",
-      "rel": "assets/board_pins.h",
-      "role_zh": "C11 固件硬件引脚映射头文件",
-      "role_en": "C11 Firmware Pin Mapping Header",
-      "bytes": 7014,
-      "human": "6.8 KB",
-      "sha256": "6dbd1fc57442"
+      "name": "EdgeGate-S3-4L",
+      "kind": "completed_baseline",
+      "layers": 4,
+      "components": 96,
+      "summary_zh": "工业边缘网关基线：V4.1.128 原生 sch_drc 0/0/0 + pcb_drc 0 + 12/12 铜皮，3 组差分 skew=0.00 mil，98.4 MASTER。",
+      "summary_en": "Industrial gateway baseline: native V4.1.128 sch_drc 0/0/0 + pcb_drc 0 + 12/12 pours, 3 diff pairs skew=0.00 mil, 98.4 MASTER."
     },
     {
-      "name": "SIGNOFF_SUMMARY.md",
-      "rel": "assets/SIGNOFF_SUMMARY.md",
-      "role_zh": "全栈签核结果摘要卡",
-      "role_en": "Full-Stack Sign-Off Summary Card",
-      "bytes": 842,
-      "human": "842 B",
-      "sha256": "b8e19bd89de5"
-    },
-    {
-      "name": "ibom.html",
-      "rel": "assets/ibom.html",
-      "role_zh": "离线交互式装配与焊盘检查表",
-      "role_en": "Offline Interactive BOM Workbench",
-      "bytes": 384968,
-      "human": "375.9 KB",
-      "sha256": "9cbadb539e7b"
+      "name": "泰山派 4M RK3588 12L",
+      "kind": "ongoing_not_complete",
+      "layers": 12,
+      "components": 1497,
+      "summary_zh": "进行中（未宣称整板完结投板）：47 页 A3 / 1,497 件 / 6,032 脚 s13_modular_verified 满板原理图 0 错 0 悬空（G_SCH18 282→0、绕环 18→0）；12L PCB 阶段 3A 683/1,010 网、14/14 铜皮、Clearance=0、67/67 差分 P18 全绿，后续阶段 3B 688/1,010 网（-372 领口孔、16/16 铜皮、ARTWORK_SHORT=0），剩余 327/322 网触及纯通孔物理天花板分阶段推进中。",
+      "summary_en": "Ongoing (NOT claimed complete): 47-sheet A3 / 1,497 parts / 6,032 pins s13_modular_verified schematic (0 err / 0 dangling, G_SCH18 282→0, loops 18→0); 12L PCB Stage 3A 683/1,010 nets, 14/14 pours, Clearance=0, 67/67 diff P18 green; Stage 3B 688/1,010 (-372 collar vias, 16/16 pours, ARTWORK_SHORT=0); remaining 327/322 nets gated by through-via ceiling."
     }
   ],
-  "gallery": [],
-  "eval_rows": 9,
-  "index_bytes": 997996
+  "assets_total_files": 17,
+  "assets_total_bytes": 4608374,
+  "max_single_asset_bytes": 356511,
+  "all_assets_under_350kb": true
 }

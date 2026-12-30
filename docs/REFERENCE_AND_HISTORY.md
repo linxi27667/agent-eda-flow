@@ -47,3 +47,14 @@
   - `pin_swap.py` locks `CLK/CK`, `DQS`, `DM/DMI`, `CA`, `CS`, `CKE`, `ODT`, `RESET`, and `ZQ` pins, and permits `DQ` swapping strictly within the same byte lane (`DQ0..7`, `DQ8..15`, etc.).
   - `hs_router.py` supports multi-wave `135°` meanders in `tune_length_groups` plus `build_lpddr4_length_groups()` for `DQ0..7+DQS0+DM0`, `DQ8..15+DQS1+DM1`, and `CLK+CA`.
 - **Canonical 6-Phase Hardware Flow & Diagrams**: See [`docs/AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md).
+
+---
+
+## 4. Wave 7.0–7.6.1 Evolution Ledger (Post-Removal of Auto-Solvers)
+
+- **`v7.0`–`Wave 7.4` (`47` MCP · `.eext v4.0.0`)**: Physically removed 12 legacy auto-solvers (`-70,820` lines; legacy commands exit `2`); introduced `sch-compose`, `pcb-ruler`, `G_SCH1..19` (`G_SCH18` dashed-box crossing / `G_SCH19` wrap loops), and `P18/P20/P21`.
+- **`Wave 7.5` (`8518b9c`)**: 3-layer envelope (pad + silk + body) eliminating `P21` / `D013` body collisions, rounded-outline edge-connector `P22` / `D014`, 2D audit error box overlays, automatic bottom-side silk `mirror=True`, `D004 fpVias` recognition, `P23–P25` DFM/health profile (`via_on_foreign_pad`, `trace_neckdown`, `decap_distance`), and native `net_attrs` coloring.
+- **`Wave 7.5.1` (`a29ff7b`)**: Real EasyEDA Pro WebGPU 4-angle 3D capture (`mil` camera distance + auto-crop, `review_3d: VERIFIED`), OBB SAT / hollow connector cavity exemption / `L11` closure / `P17` / `P22` calibrated against **9 open-source golden boards** (anchored on `Candis-ESP32S31`), artisan primitives (`via_tented: true` `-1000`, `fills`, `silk_texts`, `hide_designators`), and `place_relative`.
+- **`Wave 7.6` (`58d0394`)**: Cross-board deterministic rulers (`via_pockets`, `prune_redundant`, `qfn_escape`) with P4 solder-mask dam guard, `outer_layer_gnd_pour: "guarded"` (18 mil HS diff / 20 mil crystal guards + `PROHIBIT ["COPPER","POUR"]` keepout inheritance + `keep_island: false`), vendored `easyeda-eprj3` fixes (`L010`/`L008`/`D010`), and the **3-consecutive-round `<1%` plateau stop-loss rule**.
+- **`Wave 7.6.1` (`bb43ad1`)**: Dual-side per-pad OBB **`solderability_pad_clearance`** (incl. cross-side `L12` TH ↔ opposite-side SMD `<6.0 mil` hard error, exempting ±135° RF Y-switch shared pads) and **`tall_connector_solder_shadow`** (`<8.0 mil` warning), achieving **9/9 golden boards `delta = +0` zero regression** (`sp=0E`, `sh=0`).
+- **Restrained 2D Net Palette (`Candis-ESP32S31` Standard)**: Keep `GND.specialColor = null` so outer red/blue copper preserves native contrast; highlight at most 4 critical net classes board-wide (`#00FF00` diff/Kelvin, `#FFFF00` RF/SW, `#FF9900` main power, `#00D4FF` 3V3 logic rail).

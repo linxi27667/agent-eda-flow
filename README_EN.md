@@ -1,6 +1,6 @@
 # agent-eda-flow
 
-Start with [Agent-authored drawing](docs/AGENT_DRAWING.md). Trace real pins with `signal`, compose clean modules with `sch-compose`, draft explicit geometry with `pcb-ruler`, `draw-sch`, and `draw-pcb`, then reopen and verify through offline gates, vector copper LVS, and native EasyEDA Pro DRC.
+Start with [Agent-authored drawing](docs/AGENT_DRAWING.md). Trace real pins with `signal`, compose clean modules with `sch-compose`, draft explicit geometry with the 14-mode `pcb-ruler`, `draw-sch`, and `draw-pcb`, then reopen and verify through offline gates, dual-side solderability hard gates, Shapely RS-274X copper LVS, native WebGPU 3D capture, and EasyEDA Pro native DRC.
 
 Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, exit codes `0 / 1 / 2`). Install the [geometry extra](docs/W02_ARTWORK_LVS.md) (Shapely) to reconstruct ordered RS-274X regions, clear polarity, and plated through-hole connectivity. Missing evidence or unavailable geometry exits `2`. Offline PASS never authorizes manufacturing release. See [W0–W1 baseline](docs/W01_VERIFICATION.md), [W3 native batch](docs/W03_NATIVE_VERIFICATION.md), [W4 SPICE](docs/W04_SPICE_VERIFICATION.md), [W5 candidate optimizer](docs/W05_CANDIDATE_OPTIMIZER.md), and [W6 module contracts](docs/W06_MODULE_CONTRACTS.md).
 
@@ -11,24 +11,51 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.6.1-0E6B47.svg)](#wave-75--761-milestones)
 
-**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · `Wave 7.4` · `47` active MCP tools + `.eext v4.0.0`):**
+**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.6.1`** · `47` active MCP tools + `.eext v4.0.0`):**
 
 - **12 Legacy Auto-Solvers Physically Removed (`v7.0`, `-70,820` lines)**: `pcb-place`, `pcb-route`, and `auto-layout` always exit `2` with guidance toward explicit Agent-authored commands (`signal`, `sch-compose`, `draw-sch`, `pcb-ruler`, `draw-pcb`).
-- **Deterministic Drafting Rulers (`Wave 7.0–7.4`)**: `sch-compose` delivers 0-token Bento schematic modules with intra-box wires, cross-box semantic net labels, and dual-side ESD/Type-C fanout; `pcb-ruler` provides `diff_pair`, `bga_fanout`, `corridor`, `bus_river`, `diff_bundle`, `power_fanout`, `via_fence`, `gloss`, `bundle_inspect`, and IPC-7351 `place_array`.
-- **Hard Verification Gates**: schematic craftsmanship `G_SCH1..19` (`G_SCH17` blank boxes, `G_SCH18` border crossings, `G_SCH19` crossings/loops), PCB audit `P1..P21` (`P18` diff coupling/skew, `P20` 45° routing aesthetics, `P21` IPC-7351 courtyards & M3 keepouts), optional Shapely RS-274X copper LVS, and native EasyEDA Pro `sch-drc` / `pcb-drc` with live pour rebuild.
-- **Zero Runtime Dependencies**: `dependencies = []` in `pyproject.toml`; pure Python 3.11+ reads and writes V4 `.eprj3` / `.epro2` in `<0.5s`. `lceda-pro` Desktop CLI is used exclusively for `SYS_LIB` pin inspection, pour rebuild, screenshots, native DRC, and Gerber/BOM/CPL export (never auto-place / auto-route).
-- **EasyEDA Pro Companion Extension (`v4.0.0` · [`extension/`](extension/README.md))**: zero-permission offline hardware toolbox (22 JLCPCB stackups, DFM/BOM checks, safe micro-fixes, GND stitching, `board_pins.h` export) plus optional local `127.0.0.1` Studio/MCP reverse-RPC acceleration bridge.
+- **Zero Runtime Dependencies**: `dependencies = []` in `pyproject.toml`; pure Python 3.11+ reads and writes V4 `.eprj3` / `.epro2` in `<0.5s`. `lceda-pro` Desktop CLI is used exclusively for `SYS_LIB` pin inspection, pour rebuild, WebGPU 3D / 2D capture, native DRC, and Gerber/BOM/CPL export (never auto-place / auto-route).
+- **EasyEDA Pro Companion Extension (`v4.0.0` · [`extension/`](extension/README.md))**: zero-permission offline hardware toolbox (22 JLCPCB stackups, DFM/BOM checks, safe micro-fixes, GND stitching, `board_pins.h` export) plus optional local `127.0.0.1` Studio/MCP reverse-RPC bridge.
 
 ---
 
-## Verified Real-Board Milestones (`Wave 7.4`)
+## Wave 7.5 → 7.6.1 Milestones
 
-| Board | Complexity | Verified Evidence | Honest Boundary |
-| :--- | :---: | :--- | :--- |
-| **`EdgeGate-S3-4L`** | `4L` · `96` real `SYS_LIB` parts | Live `V4.1.128` native `sch_drc 0/0/0` + `pcb_drc 0` + `12/12` pours rebuilt; USB/RS485/CAN diff skew `0.00 mil`; `98.4 MASTER` | Complete, fab-ready |
-| **`ESP32-P4+C6 Media 6L`** | `6L` `76×52mm` · `225` parts / `8` sheets | `G_SCH1..19=0`, `171/171 (100%)` routed, `11/11` diff `P18=0E/0W`, `P16/P17/P20/P21=0E/0W`, live `sch_drc 0/0/0` + `pcb_drc 0` + `5/5` pours, `Gerber.zip (547 KB)` / `BOM.csv` / `CPL.csv` | Complete (offline Gerber polygon LVS requires optional Shapely) |
-| **TaishanPi 4M RK3588** | `12L` 1,088-ball BGA · `1,497` parts / `47` sheets | Full schematic `s13_modular_verified` (`G_SCH18` `282→0`, loops `18→0`, native `0` errors / `0` dangling); 12L PCB `1,337→0` silk overlaps, M3 `>=72 mil`, LPDDR5 `151/151`, `67/67` diff `P18` green, `GND 100%`, Stage 3A `409/1,010` nets `0` shorts | Ongoing (`1,144` flywires remaining; not claimed complete) |
+| Milestone | Key Engineering Upgrade | Verification |
+| :--- | :--- | :--- |
+| **`Wave 7.5`** (`8518b9c`) | 3-layer envelope (pad + silk + body) eliminating `P21` / `D013` body collisions; rounded-outline edge-connector `P22` / `D014` overhang gate; 2D audit red error boxes; automatic bottom silk `mirror=True`; `D004 fpVias`; `P23–P25` DFM/health profile; native `net_attrs` coloring. | Eliminates 3D enclosure/connector overhang blind spots. |
+| **`Wave 7.5.1`** (`a29ff7b`) | Native WebGPU 4-angle 3D capture (`mil` camera + auto-crop, `review_3d: VERIFIED`); OBB SAT / hollow connector cavity exemption / `L11` closure / `P17` / `P22` calibrated on **9 open-source golden boards** (anchored on `Candis-ESP32S31`); artisan primitives (`via_tented: true`, `fills`, `silk_texts`, `hide_designators`) & `place_relative`. | Zero false positives on hollow cavities; repeatable 3D review. |
+| **`Wave 7.6`** (`58d0394`) | Cross-board deterministic rulers (`via_pockets`, `prune_redundant`, `qfn_escape`) + P4 solder-mask dam guard; `outer_layer_gnd_pour: "guarded"` (18 mil HS diff / 20 mil crystal guards, `PROHIBIT ["COPPER","POUR"]` inheritance, `keep_island: false`); vendored `eprj3` `L010`/`L008`/`D010` fixes; **3-round `<1%` plateau stop-loss iron rule**. | `ESP32-P4+C6` achieves `0` dead / `0` slivers / `0` unstitched. |
+| **`Wave 7.6.1`** (`bb43ad1`) | Dual-side per-pad OBB **`solderability_pad_clearance`** (cross-side `L12` TH ↔ opposite SMD `<6.0 mil` error; exempts ±135° RF Y-switch shared pads) and **`tall_connector_solder_shadow`** (`<8.0 mil` warning). | **9/9 golden boards `delta = +0` zero regression** vs `58d0394` (`sp=0E`, `sh=0`). |
+
+### `Candis-ESP32S31` Restrained 2D Net Palette
+
+Keep `GND.specialColor = null` (native red/blue copper preserved) and highlight at most 4 critical net classes board-wide: `#00FF00` diff/Kelvin, `#FFFF00` RF/SW, `#FF9900` primary power, `#00D4FF` 3V3 logic rail.
+
+---
+
+## Verified Real-Board Gallery (`Wave 7.6.1` · Native WebGPU 3D & 2D)
+
+All images live under [`docs/assets/showcase_v761/`](docs/assets/showcase_v761/) (`<= 350 KB` each, EXIF stripped).
+
+| Board & Specs | 3D Iso | 3D Top / Bottom | 2D Copper (Candis 4-Color) |
+| :--- | :---: | :---: | :---: |
+| **`CoreH7-SDRAM-RF 6L`**<br>`72×50mm` · `116` parts · `JLC06161H-3313`<br>`STM32H743IIT6` + backside 32MB TSOP-54 SDRAM + `W25Q128` + `SX1262` LoRa 50Ω SMA + dual CAN-FD + 40P RGB565<br>Native `sch_drc 0/0`, **`pcb_drc 0`**, `5/5` pours (`0` dead), `solder 0E/0W`, `shadow 0`, **6L copper LVS `PASS`** (116/116), 3 live dual-screen recordings | <img src="docs/assets/showcase_v761/coreh7_3d_iso.jpg" width="240" alt="CoreH7 3D Iso"> | <img src="docs/assets/showcase_v761/coreh7_3d_top.jpg" width="210" alt="CoreH7 3D Top"><br><img src="docs/assets/showcase_v761/coreh7_3d_bottom.jpg" width="210" alt="CoreH7 3D Bottom"> | <img src="docs/assets/showcase_v761/coreh7_2d.png" width="220" alt="CoreH7 2D Copper"> |
+| **`ESP32-P4+C6 Media 6L v3`**<br>`76×52mm` · `225` parts / `8` sheets<br>`171/171 (100%)`, `11/11` HS diff (`P18=0E/0W`, `78.3%`), `7/7` guarded pours (`0` dead / `0` slivers), `300` GND vias<br>Native `sch_drc 0/0/0`, **`pcb_drc 0`**, `solder 0E/0W`, `shadow 0`, **6L copper LVS `PASS (full)`**, `Gerber 770.9 KB` | <img src="docs/assets/showcase_v761/esp32p4_3d_iso.jpg" width="240" alt="ESP32-P4 3D Iso"> | <img src="docs/assets/showcase_v761/esp32p4_3d_top.jpg" width="210" alt="ESP32-P4 3D Top"><br><img src="docs/assets/showcase_v761/esp32p4_3d_bottom.jpg" width="210" alt="ESP32-P4 3D Bottom"> | <img src="docs/assets/showcase_v761/esp32p4_2d.png" width="220" alt="ESP32-P4 2D Copper"> |
+| **`PocketEdge-S3-Mini v2 candis`**<br>`40×30mm R2.2` · `88` parts (**`57×0201`**)<br>2.4GHz ceramic antenna + IPEX `±135°` Y-switch, 6L RF keepout + `28`-via GND fence, Candis 4-color (`GND=null`, 16 key nets)<br>Native `sch_drc 0/0/0`, **`pcb_drc 0`**, `5/5` pours (`0` dead), `P21=0E/2W`, `solder 0E/0W`, `shadow 0`, **6L LVS `0` err** | <img src="docs/assets/showcase_v761/pocketedge_3d_iso.jpg" width="240" alt="PocketEdge 3D Iso"> | <img src="docs/assets/showcase_v761/pocketedge_3d_top.jpg" width="210" alt="PocketEdge 3D Top"><br><img src="docs/assets/showcase_v761/pocketedge_3d_bottom.jpg" width="210" alt="PocketEdge 3D Bottom"> | <img src="docs/assets/showcase_v761/pocketedge_2d.png" width="220" alt="PocketEdge 2D Copper"> |
+| **`MiniPSU-PD65 4L`**<br>`68×46mm` · `99` parts · `JLC04161H-7628`<br>65W USB-C PD + dual Buck `TPS54560`/`MP2451` + `11` solid `FILL` power blocks + Amass XT30<br>`P21=0E/0W`, `solder 0E/0W`, `shadow 0`, `pcb-audit 0E/5W`, `8/8` pours (`0` dead), **4L LVS `PASS`**, 3D `VERIFIED` | <img src="docs/assets/showcase_v761/minipsu_3d_iso.jpg" width="240" alt="MiniPSU 3D Iso"> | <img src="docs/assets/showcase_v761/minipsu_3d_top.jpg" width="210" alt="MiniPSU 3D Top"><br><img src="docs/assets/showcase_v761/minipsu_3d_bottom.jpg" width="210" alt="MiniPSU 3D Bottom"> | <img src="docs/assets/showcase_v761/minipsu_2d.png" width="220" alt="MiniPSU 2D Copper"> |
+
+<img src="docs/assets/showcase_v761/esp32p4_guarded_pour.jpg" width="760" alt="ESP32-P4+C6 L1 Guarded Outer GND Pour">
+
+### Honest Boundaries (Incl. Baseline & Ongoing Stress Test)
+
+- **`CoreH7-SDRAM-RF 6L`**: 1 discrete RX `P18` warning (`USB` `86.4%` PASS); `P20` 6 EPAD `off_45` / 2 `staircase` / 5 `detour`; VNA & bring-up pending.
+- **`PocketEdge-S3-Mini v2 candis`**: offline `eprj3` flags 38 intentionally unmarked NC pins and a `FILL_VBUS_PROT_IN_L1` note.
+- **`MiniPSU-PD65 4L`**: `cp4_verify.json` logs 4 duplicate `layerId:12` M3 cutout `Hole` `otherClearance` hints (4 physical corner holes verified in `GKO`/3D); upstream `sch/s5` has 19 unmarked NC pins.
+- **`EdgeGate-S3-4L`** (baseline): `4L` · `96` real `SYS_LIB` parts, native `sch_drc 0/0/0` + `pcb_drc 0` + `12/12` pours, `skew=0.00 mil`, `98.4 MASTER`.
+- **TaishanPi 4M RK3588 (`12L` stress test — ongoing, NOT claimed complete)**: `s13_modular_verified` 47-sheet A3 / `1,497` parts / `6,032` pins (`0` err / `0` dangling, `G_SCH18` `282→0`, loops `18→0`); Stage 3A `683/1,010` nets, `14/14` pours, `Clearance=0`, `67/67` diff `P18` green; Stage 3B `688/1,010` (`-372` collar vias, `16/16` pours, `ARTWORK_SHORT=0`); remaining `327` / `322` nets gated by pure `14/8 mil` through-via ceiling.
 
 ---
 
@@ -38,9 +65,9 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 flowchart TD
     S["Start: agent-eda roadmap --path PROJ / eda_workflow_check"] --> P0["Phase 0: 5-Table Freeze, LCSC Pin Hydration & 22-Stackup SI"]
     P0 --> P1["Phase 1: sch-compose / draw-sch / sch-build -> pinmux-check -> sch-audit (G_SCH1..19) -> native sch-drc"]
-    P1 --> P2["Phase 2: pcb-ruler (place_array / bga_fanout / diff_bundle / bus_river) -> draw-pcb explicit placement & pours"]
-    P2 --> P3["Phase 3: ground-stitch + explicit silk via draw-pcb -> pcb-audit (P1..P21) -> gloss"]
-    P3 --> P4["Phase 4: client-verify --pcb-drc --export-fab -> tapeout-signoff (PASS/FAIL/UNMEASURED) -> handoff"]
+    P1 --> P2["Phase 2: 14-mode pcb-ruler (place_array / place_relative / via_pockets / qfn_escape / diff_bundle) -> draw-pcb"]
+    P2 --> P3["Phase 3: guarded outer GND pour + ground-stitch + silk -> pcb-audit (P1..P25 + solderability + shadow)"]
+    P3 --> P4["Phase 4: client-verify --pcb-drc --export-fab (3D VERIFIED) -> tapeout-signoff (0/1/2) -> handoff"]
 ```
 
 ---
@@ -79,13 +106,18 @@ uv run python scripts/build_extension.py
 # Output: extension/dist/agent-eda-flow-companion-4.0.0.eext
 ```
 
-## Testing & CI
+## Testing & Verification (`Wave 7.6.1`)
 
 ```bash
 (cd vendor/easyeda-eprj3 && npm test)
 uv run ruff check src tests evals scripts
 uv run pytest -v
 ```
+
+- `ruff check src tests evals scripts`: **`All checks passed!`**
+- `pytest -q`: **`669 passed, 2 skipped, 0 failed`** (`671` total)
+- `validate-schemas`: **`47/47/47` · `0` violations**; `deterministic-mcp`: **`6/6 PASS`** (`47` tools @ `bb43ad1`)
+- Golden calibration: **`9/9` boards `delta = +0` (`sp=0E`, `sh=0`)**
 
 Part of the `agent-*` automation suite alongside [`agent-mcu-flow`](https://github.com/linxi27667/agent-mcu-flow), [`agent-browser-bridge`](https://github.com/linxi27667/agent-browser-bridge), [`agent-desktop`](https://github.com/linxi27667/agent-desktop), and [`agent-mobile-auto`](https://github.com/linxi27667/agent-mobile-auto).
 

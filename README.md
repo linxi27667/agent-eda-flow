@@ -1,6 +1,6 @@
 # AgentEDA-Flow（`agent-eda-flow`）
 
-**画板从 [Agent 自主绘改](docs/AGENT_DRAWING.md) 开始。** 先查真实引脚与工程事实，再由 Agent 通过确定性制图尺子与显式坐标完成原理图、PCB、铺铜、过孔与丝印，最后用离线审计、实铜 LVS 与嘉立创 EDA 专业版原生 DRC 闭环验真。
+**画板从 [Agent 自主绘改](docs/AGENT_DRAWING.md) 开始。** 先查真实引脚与工程事实，再由 Agent 通过确定性制图尺子与显式坐标完成原理图、PCB、铺铜、过孔与丝印，最后用离线审计、双面可焊性硬门禁、实铜 LVS、真机 WebGPU 3D 与嘉立创 EDA 专业版原生 DRC 闭环验真。
 
 > **先看检查范围与三态裁决**：所有检查入口统一输出 `PASS / FAIL / UNMEASURED`（退出码 `0 / 1 / 2`）与输入哈希证据链。`tapeout-signoff --require-full-fab` 缺证据或未装可选 `geometry`（Shapely）后端返回 `2`，发现硬错误返回 `1`。离线通过和 SPICE 文件生成均**不自动授予投板放行权限**。详见 [W0–W1 基线](docs/W01_VERIFICATION.md) · [W2 实铜 LVS](docs/W02_ARTWORK_LVS.md) · [W3 原生制造包](docs/W03_NATIVE_VERIFICATION.md) · [W4 有指标 SPICE](docs/W04_SPICE_VERIFICATION.md) · [W5 候选对照](docs/W05_CANDIDATE_OPTIMIZER.md) · [W6 模块契约](docs/W06_MODULE_CONTRACTS.md)。
 
@@ -12,27 +12,69 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.6.1-0E6B47.svg)](#一wave-75--761-四大关键跃升)
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（协议基线 `v2.0.0` · 当前里程碑 `Wave 7.4` · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（协议基线 `v2.0.0` · 当前里程碑 **`Wave 7.6.1`** · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
 
 - **去黑盒架构（「真眼 · 真尺 · 铁闸」）**：已于 `v7.0` 物理移除全部 **12 个废弃自动布局/布线/寻优求解器**（净减 **`70,820`** 行旧代码，历史 `auto-layout` / `pcb-place` / `pcb-route` 调用固定返回退出码 `2` 并引导切回自主路径）。决策权 100% 归工程师与 Agent：
-  1. **真眼（感知与实机直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema `47/47/47` 零违例）+ 嘉立创专业版伴生扩展 **`v4.0.0`**（[`extension/`](extension/README.md)，可选本地 Studio/MCP 反向 RPC 加速桥读板/高亮/截屏/显式微修与回滚）。
-  2. **真尺（零黑盒确定性 CAD 制图尺子）**：原理图侧 `sch-compose` / `eda_sch_compose` 实现 0-Token 紧凑 Bento 子框排布、同框短直实连与跨框可见语义标签解耦；PCB 侧 `pcb-ruler` / `eda_pcb_ruler` 提供 `diff_pair`、`bga_fanout`、`corridor`、`bus_river`、`diff_bundle`、`power_fanout`、`via_fence`、`gloss`、`bundle_inspect` 与 `place_array`（IPC-7351 显式阵列排布）等确定性几何尺子。
-  3. **铁闸（四重硬门禁与原生真机验收）**：原理图工艺门禁 `G_SCH1..19`（含 `G_SCH17` 空白框、`G_SCH18` 绿线穿虚线框、`G_SCH19` 交叉/绕环）→ PCB 审计与美学门禁 `P1..P21`（含 `P18` 差分耦合/偏斜、`P20` 45° 工艺美学、`P21` IPC-7351 布局净距与 M3 禁布环）→ RS-274X/Excellon 实铜矢量 LVS（需可选 `geometry` 依赖）→ 嘉立创 EDA 专业版原生 `sch-drc` / `pcb-drc` 重铺铜核验。
-- **工程读写零外部运行时依赖**：`pyproject.toml` `dependencies = []`，纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`）；`lceda-pro` 桌面 CLI 仅用于 `SYS_LIB` 真引脚内省、原件同步、重铺铜、高清截图、`sch-drc`/`pcb-drc` 与 Gerber/BOM/CPL 导出，严禁调用客户端自动布局/自动布线。
+  1. **真眼（感知与真机 WebGPU 3D 直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema **`47/47/47`** 零违例）+ 嘉立创专业版伴生扩展 **`v4.0.0`**（[`extension/`](extension/README.md)）+ **Wave 7.5.1 真机 WebGPU 4 视角 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）**。
+  2. **真尺（零黑盒 14 模式确定性 CAD 制图尺子）**：原理图侧 `sch-compose` / `eda_sch_compose` 实现 0-Token 紧凑 Bento 子框排布与跨框语义标签解耦；PCB 侧 `pcb-ruler` / `eda_pcb_ruler` 提供 `place_array`、`place_relative`、`via_pockets`、`qfn_escape`、`diff_pair`、`diff_bundle`、`bga_fanout`、`corridor`、`bus_river`、`power_fanout`、`via_fence`、`prune_redundant`、`gloss` 与 `bundle_inspect`。
+  3. **铁闸（四重硬门禁与原生真机验收）**：原理图 `G_SCH1..19`（含 `G_SCH17` 空白框、`G_SCH18` 穿虚线框、`G_SCH19` 交叉/绕环）→ PCB **`P1..P25` + Wave 7.6.1 `solderability_pad_clearance` + `tall_connector_solder_shadow`**（含三层包络 `P21`、圆角边缘连接器 `P22`、工艺健康画像 `P23–P25`）→ RS-274X/Excellon 实铜矢量 LVS（需可选 `geometry` 依赖）→ 嘉立创 EDA 专业版原生 `sch-drc` / `pcb-drc` 重铺铜核验。
+- **工程读写零外部运行时依赖**：`pyproject.toml` `dependencies = []`，纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`）；`lceda-pro` 桌面 CLI 仅用于 `SYS_LIB` 真引脚内省、原件同步、重铺铜、3D/2D 高清截图、`sch-drc`/`pcb-drc` 与 Gerber/BOM/CPL 导出，严禁调用客户端自动布局/自动布线。
 - **双模式知识自适应**：已挂载 [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md)（16 篇硬件实战手册）时按知识库 + 项目规则画；无知识库时仅凭仓内文档与 `lcsc-pins` 真引脚查表即可独立作业。
 
 ---
 
-## 零、Wave 7.4 三大真实板卡实证（公开诚实边界）
+## 一、Wave 7.5 → 7.6.1 四大关键跃升
 
-| 板卡 / 复杂度 | 层数与器件规模 | 实测验证结果 | 当前边界 |
+| 里程碑 | 核心能力跃升 | 实证与回归结果 |
+| :--- | :--- | :--- |
+| **`Wave 7.5`** (`8518b9c`) | **三层包络与边缘防悬空**：焊盘 + 白框 + 装配/本体三层包络根治 `P21` / `D013` 实体撞车；圆角板框边缘连接器 `P22` / `D014` 防悬空；2D 审查图红框标错；翻底面自动 `mirror=True`；`D004 fpVias` 识别；`P23–P25` 工艺/布局健康画像；原生 `net_attrs` 分色。 | 根除 2D 框不撞但 3D 实体撞壳/悬空盲区。 |
+| **`Wave 7.5.1`** (`a29ff7b`) | **真机 WebGPU 3D 与 9 标杆校准**：4 视角真机 WebGPU 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）；OBB SAT / 空心连接器腔体豁免 / `L11` 闭合与 `P17`/`P22` 对齐 **9 块开源标杆板**（主标杆 `立创·Candis-ESP32S31`）；新增工匠原语 `via_tented`（`-1000`）/`fills`/`silk_texts`/`hide_designators` 与 `place_relative`。 | 3D 视角稳定可读，复杂连接器腔体零误报。 |
+| **`Wave 7.6`** (`58d0394`) | **跨板尺子、护栏铺铜与止损铁律**：`via_pockets` / `prune_redundant` / `qfn_escape` + P4 阻焊坝守卫；`outer_layer_gnd_pour: "guarded"` 护栏外层 GND 铺铜（`PROHIBIT ["COPPER","POUR"]` 退让高速差分 `18 mil` / 晶振 `20 mil`，`keep_island: false`）；修复 `eprj3` `L010`/`L008`/`D010`；确立**连续 3 轮 `<1%` 平台期止损铁律**。 | `ESP32-P4+C6` 满铺铜达成 `0` 死铜 / `0` 碎铜 / `0` 孤岛。 |
+| **`Wave 7.6.1`** (`bb43ad1`) | **双面可焊性硬门禁与高件焊接阴影**：双面逐焊盘 OBB **`solderability_pad_clearance`**（跨面 `L12` TH ↔ 背面 SMD `<6.0 mil` 硬错，豁免 ±135° RF Y 型共享焊盘）与 **`tall_connector_solder_shadow`**（`<8.0 mil` 告警）。 | **9/9 开源标杆板对比 `58d0394` 全部 `delta = +0` 零回归**（`sp=0E`, `sh=0`）。 |
+
+### `Candis-ESP32S31` 克制 2D 网络配色标准
+
+摒弃满屏花哨荧光色，保持红蓝原生铜皮视觉质感：
+
+| 网络类别 | `specialColor` | 用途说明 |
+| :--- | :---: | :--- |
+| **`GND`** | **`null`** | 保持外层红/蓝原生铜皮，避免青绿满铺淹没高速线与功率块 |
+| 高速差分 / 反馈采样 | `#00FF00` | USB / MIPI / ETH / Buck FB 开尔文采样 |
+| 射频 / 开关节点 | `#FFFF00` | 50Ω RF 馈线 / Buck SW 开关节点 |
+| 主功率电源轨 | `#FF9900` | 主供电、VBUS 与大电流 `FILL` 铜块 |
+| 逻辑供电轨 | `#00D4FF` | `3V3` 逻辑供电轨（全板突出类别严格 **`<= 4`** 类） |
+
+---
+
+## 二、Wave 7.6.1 四块真实量产验证板图文画廊（+ 基线与极限压测诚实边界）
+
+> 全部实图源自嘉立创 EDA 专业版 `V4.1.128` 真机 3D WebGPU 与 2D 红铜实拍，已等比缩放压缩至单图 `<= 350 KB` 并剥离全部 EXIF 元数据（位于 [`docs/assets/showcase_v761/`](docs/assets/showcase_v761/)，交互放大体验见 [在线展台](https://linxi27667.github.io/agent-eda-flow/)）。
+
+| 板卡与核心参数 | 真机 3D 斜视 | 真机 3D 顶视 / 底视 | 原生 2D 红铜（Candis 4 色） |
+| :--- | :---: | :---: | :---: |
+| **`CoreH7-SDRAM-RF 6L`**<br>`72×50mm` · `116` 件 · `JLC06161H-3313`<br>`STM32H743IIT6` + 背面 32MB TSOP-54 SDRAM + `W25Q128` + `SX1262` LoRa 50Ω SMA + 双 CAN-FD + 40P RGB565<br>原生 `sch_drc=0/0` · **`pcb_drc=0`** · `5/5` 铜皮 `0` 死铜 · `solder=0E/0W` · `shadow=0` · **6L 实铜 LVS `PASS`** · 3 段 `2560×1600` 双屏实机录屏 | <img src="docs/assets/showcase_v761/coreh7_3d_iso.jpg" width="240" alt="CoreH7 3D Iso"> | <img src="docs/assets/showcase_v761/coreh7_3d_top.jpg" width="210" alt="CoreH7 3D Top"><br><img src="docs/assets/showcase_v761/coreh7_3d_bottom.jpg" width="210" alt="CoreH7 3D Bottom"> | <img src="docs/assets/showcase_v761/coreh7_2d.png" width="220" alt="CoreH7 2D Copper"> |
+| **`ESP32-P4+C6 Media 6L v3`**<br>`76×52mm` · `225` 件 / `8` 页<br>`171/171 (100%)` · `11` 对高速差分（`P18=0E/0W`, `78.3%`）· `7/7` 护栏满铺铜 `0` 死铜 / `0` 碎铜 · `300` GND 孔<br>原生 `sch_drc=0/0/0` · **`pcb_drc=0`** · `solder=0E/0W` · `shadow=0` · **6L 实铜 LVS `PASS (full)`** · `Gerber 770.9 KB` | <img src="docs/assets/showcase_v761/esp32p4_3d_iso.jpg" width="240" alt="ESP32-P4 3D Iso"> | <img src="docs/assets/showcase_v761/esp32p4_3d_top.jpg" width="210" alt="ESP32-P4 3D Top"><br><img src="docs/assets/showcase_v761/esp32p4_3d_bottom.jpg" width="210" alt="ESP32-P4 3D Bottom"> | <img src="docs/assets/showcase_v761/esp32p4_2d.png" width="220" alt="ESP32-P4 2D Copper"> |
+| **`PocketEdge-S3-Mini v2 candis`**<br>`40×30mm R2.2` · `88` 件（含 **`57×0201`**）<br>2.4GHz 陶瓷天线 + IPEX `±135°` Y 型切换 · 6L 全净空 `28` 孔围栏 · Candis 4 色（`GND=null`, 16 关键网）<br>原生 `sch_drc=0/0/0` · **`pcb_drc=0`** · `5/5` 铜皮 `0` 死铜 · `P21=0E/2W` · `solder=0E/0W` · `shadow=0` · **6L 实铜 LVS `0` 错** | <img src="docs/assets/showcase_v761/pocketedge_3d_iso.jpg" width="240" alt="PocketEdge 3D Iso"> | <img src="docs/assets/showcase_v761/pocketedge_3d_top.jpg" width="210" alt="PocketEdge 3D Top"><br><img src="docs/assets/showcase_v761/pocketedge_3d_bottom.jpg" width="210" alt="PocketEdge 3D Bottom"> | <img src="docs/assets/showcase_v761/pocketedge_2d.png" width="220" alt="PocketEdge 2D Copper"> |
+| **`MiniPSU-PD65 4L`**<br>`68×46mm` · `99` 件 · `JLC04161H-7628`<br>65W USB-C PD + 双同步 Buck `TPS54560`/`MP2451` + `11` 块实心 `FILL` 功率铜块 + Amass XT30<br>`P21=0E/0W` · `solder=0E/0W` · `shadow=0` · `pcb-audit 0E/5W` · `8/8` 铜皮 `0` 死铜 · **4L 实铜 LVS `PASS`** · 3D `VERIFIED` | <img src="docs/assets/showcase_v761/minipsu_3d_iso.jpg" width="240" alt="MiniPSU 3D Iso"> | <img src="docs/assets/showcase_v761/minipsu_3d_top.jpg" width="210" alt="MiniPSU 3D Top"><br><img src="docs/assets/showcase_v761/minipsu_3d_bottom.jpg" width="210" alt="MiniPSU 3D Bottom"> | <img src="docs/assets/showcase_v761/minipsu_2d.png" width="220" alt="MiniPSU 2D Copper"> |
+
+> **Wave 7.6 护栏外层 GND 满铺铜实图（`ESP32-P4+C6 Media 6L V2`）**：`18 mil` 高速差分护栏 + `20 mil` 晶振护栏 + `ESP32-C6` 全 6 层 RF 净空与 `RJ45` 隔离。
+>
+> <img src="docs/assets/showcase_v761/esp32p4_guarded_pour.jpg" width="760" alt="ESP32-P4+C6 L1 Guarded Outer GND Pour">
+
+### 全量板卡诚实边界表（含基线与进行中压测）
+
+| 板卡 / 复杂度 | 规模 | 实测核心指标 | 诚实边界 |
 | :--- | :---: | :--- | :--- |
-| **`EdgeGate-S3-4L`**（工业边缘网关） | `4L` · `96` 件真 `SYS_LIB` | 嘉立创 `V4.1.128` 原生 **`sch_drc 0/0/0` + `pcb_drc 0` + `12/12` 铜皮重建**；USB / RS485 / CAN 三组差分 `skew = 0.00 mil`；`pcb-audit 0E/0W`、`98.4 MASTER` | 端到端完整闭环，可打板 |
-| **`ESP32-P4+C6 Media 6L`**（多媒体旗舰开发板） | `6L` `76×52mm` · `225` 件 / `8` 页 | `G_SCH1..19` 全 `0`、`171/171 (100%)` 满通、`11/11` 差分 `P18=0E/0W`、`P16/P17/P20/P21=0E/0W`、`silk_over_via=0`；原生 **`sch_drc 0/0/0` + `pcb_drc 0` + `5/5` 单岛铜皮**；导出 `Gerber.zip (547 KB)` / `BOM.csv` / `CPL.csv` 与 `21` 张终审图 | 完整可投板（只读环境未装 Shapely 时离线多边形 LVS 记非阻断告警） |
-| **泰山派 4M RK3588**（开源网表极限压测） | `12L` 1,088 球 BGA · `1,497` 件 / `47` 页 | 满板原理图 **`s13_modular_verified`**：`1,497/1,497` 件 `100%` 等价、`G_SCH18` 穿框 **`282→0`**、绕环 **`18→0`**、交叉 **`1,503→47`**、原生 `0` 错 `0` 悬空；12L PCB 布局白框重压 **`1,337→0`**、M3 退距 `>=72 mil`、LPDDR5 **`151/151`** 与 `67/67` 差分 `P18` 全绿、`GND 100% (1,859 孔)`、阶段 3A 断点 **`409/1,010` 网 `0` 短路** | **诚实声明**：12L 整板仍余 `1,144` 条飞线分阶段收官中，尚未宣称整板完结投板 |
+| **`CoreH7-SDRAM-RF 6L`** | `6L` · `116` 件 | 原生 `sch_drc=0/0`、`pcb_drc=0`、`5/5` 铜皮、`solder=0E/0W`、`shadow=0`、6L 实铜 LVS `PASS` | `P18` 留 1 条分立 RX 警告（USB `86.4%` PASS）；`P20` 余 6 处 EPAD `off_45` / 2 `staircase` / 5 `detour`；待 VNA 与回板实测 |
+| **`ESP32-P4+C6 Media 6L v3`** | `6L` · `225` 件 | `171/171 (100%)`、`11/11` 差分 `P18=0E/0W`、`7/7` 护栏满铺铜 `0` 死铜、原生双零 + 6L 实铜 LVS `PASS (full)` | 完整生产包（`Gerber.zip 770.9 KB`）已导出；待打样回板验证 |
+| **`PocketEdge-S3-Mini v2 candis`** | `6L` · `88` 件 | `57×0201`、`±135°` RF Y 型切换、原生双零 + `5/5` 铜皮、`solder=0E/0W`、`shadow=0`、6L 实铜 LVS `0` 错 | 离线 `eprj3` 提示 38 个未标 `NC` 悬空脚与 `FILL_VBUS_PROT_IN_L1` 说明 |
+| **`MiniPSU-PD65 4L`** | `4L` · `99` 件 | `11` 块实心 `FILL`、`P21=0E/0W`、`solder=0E/0W`、`shadow=0`、4L 实铜 LVS `PASS`、3D `VERIFIED` | `cp4_verify.json` 报告 4 条 `layerId:12` M3 cutout 重复 `Hole` 提示（`GKO`/3D 核实四角各 1 孔）；上游 `sch/s5` 余 19 脚未显式标 `NC` |
+| **`EdgeGate-S3-4L`**（基线板） | `4L` · `96` 件 | 原生 `sch_drc 0/0/0` + `pcb_drc 0` + `12/12` 铜皮；USB/RS485/CAN `skew=0.00 mil`；`98.4 MASTER` | 端到端闭环基线板 |
+| **`泰山派 4M RK3588 12L`**（极限压测） | `12L` · `1,497` 件 / `47` 页 | 满板原理图 `s13_modular_verified`（`6,032` 脚，`0` 错 `0` 悬空，`G_SCH18` `282→0`、`G_SCH19` 绕环 `18→0`）；阶段 3A **`683/1,010`** 网、`14/14` 铜皮、`Clearance=0`、`67/67` 差分 `P18` 全绿；阶段 3B **`688/1,010`** 网（`-372` 领口孔、`16/16` 铜皮、`ARTWORK_SHORT=0`） | **进行中，未宣称整板完结投板**：纯 `14/8 mil` 通孔体系下仍余 `327`（3A）/ `322`（3B）网分阶段推进中 |
 
 ### 核心绘改入口与 6 阶段源码地图
 
@@ -41,7 +83,7 @@
 | 追引脚、跨网串联与支路 | `signal --path INPUT --pin REF.PIN`（`eda_signal`） | `signal_trace.py` |
 | 0-Token 原理图模块化排布 | `sch-compose --spec SPEC --out NEW`（`eda_sch_compose`） | `sch_ruler.py` |
 | 探原理图脚尖，显式落笔 | `draw-sch --design design.json --geometry` / `--out NEW`（`eda_draw_sch`） | `manual_design.py` |
-| 显式 PCB 制图尺子（总线/差分/阵列/光滑/围栏） | `pcb-ruler --spec SPEC`（`eda_pcb_ruler`） | `pcb_ruler.py`、`pcb_ruler_render.py` |
+| 显式 14 模式 PCB 制图尺子 | `pcb-ruler --spec SPEC`（`eda_pcb_ruler`） | `pcb_ruler.py`、`pcb_ruler_render.py` |
 | 显式移动、走线、过孔、铺铜、板槽、丝印与分色 | `draw-pcb --path SRC --patch actions.json --out NEW`（`eda_draw_pcb`） | `manual_design.py`、`pcb_writer.py` |
 
 | 所属阶段 | 源码路径（`src/agent_eda_flow/`） | 负责什么 |
@@ -49,14 +91,14 @@
 | **总入口与路线图** | `cli.py`、`mcp_server.py`（`47` 现役工具）、`mcp_installer.py` | CLI/MCP 分发、多宿主原子安装、工作区建档发布与阶段导航 |
 | **Phase 0 · 查脚与叠层** | `env_paths.py`、`spec_gate.py`、`parts_catalog.py`、`eda_client_bridge.py`、`si_pi_engine.py` | 五表冻结、真引脚/自动补水（禁用客户端自动布线）、`22` 套嘉立创叠层阻抗 |
 | **Phase 1 · 先画原理图** | `sch_ruler.py`、`sch_builder.py`、`carbon_decomposer.py`、`carbon_topologies.py`、`sch_topology_layout.py`、`sch_engine.py`、`power_graph.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`spice_verify.py`、`module_contracts.py`、`live_sch_sdk.py`、`lib_builder.py` | 0-Token `sch-compose`、自适应 A4/A3 零重叠 Carbon 原理图、零漂移 ECO、24 积木、PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查、受控 `ngspice` 验收（W4）、四类模块契约（W6）、`G_SCH1..19` |
-| **Phase 2–4 · Agent 自主 PCB 落笔与度量化** | `manual_design.py`、`signal_trace.py`、`pcb_ruler.py`、`pcb_ruler_render.py`、`board_plan.py`、`pcb_macros.py`、`pcb_metrics.py`、`board_views.py`、`pcb_inspector.py`、`workflow_compiler.py` | 显式坐标/走线/过孔/铺铜/禁布/板槽/板框/丝印落笔、写后重开回读、总线/差分/阵列/光滑尺子、只读几何/差分/EMC 指标与同构克隆 |
-| **Phase 5 · 审计与签核** | `verdict.py`、`evidence.py`、`gerber_ir.py`、`drill_ir.py`、`copper_geometry.py`、`artwork_lvs.py`、`native_batch.py`、`plane_verification.py`、`review_runner.py`、`quality_gate.py`、`pcb_audit.py`、`signoff_engine.py`、`tapeout_signoff.py`、`native_board.py`、`lens.py`、`ibom.py`、`diff_engine.py`、`handoff.py` | 三态裁决与证据链（W1）、实铜矢量 LVS（W2）、原生制造包与参考面核查（W3）、缝合地孔、`P1..P21`、原生 `pcb-drc`、ECO Diff 与 C11 固件交接 |
+| **Phase 2–4 · Agent 自主 PCB 落笔与度量化** | `manual_design.py`、`signal_trace.py`、`pcb_ruler.py`、`pcb_ruler_render.py`、`board_plan.py`、`pcb_macros.py`、`pcb_metrics.py`、`board_views.py`、`pcb_inspector.py`、`workflow_compiler.py` | 显式坐标/走线/过孔/护栏外层铺铜/实心 `FILL`/禁布/板槽/丝印/底面镜像与分色、写后重开回读、14 模式制图尺子、只读几何/差分/健康画像 |
+| **Phase 5 · 审计与签核** | `verdict.py`、`evidence.py`、`gerber_ir.py`、`drill_ir.py`、`copper_geometry.py`、`artwork_lvs.py`、`native_batch.py`、`plane_verification.py`、`review_runner.py`、`quality_gate.py`、`pcb_audit.py`、`signoff_engine.py`、`tapeout_signoff.py`、`native_board.py`、`lens.py`、`ibom.py`、`diff_engine.py`、`handoff.py` | 三态裁决与证据链（W1）、实铜矢量 LVS（W2）、原生制造包与参考面核查（W3）、缝合地孔、`P1..P25` + `solderability` + `shadow`、原生 `pcb-drc` + 4 视角 3D `VERIFIED`、ECO Diff 与 C11 固件交接 |
 | **专业版伴生扩展（`.eext`）** | [`extension/`](extension/README.md)、[`scripts/build_extension.py`](scripts/build_extension.py) | `v4.0.0` 离线硬件工具箱与可选本地 Studio/MCP 反向 RPC 加速桥 |
 | **底层 V4 数据读写** | `eprj3_parser.py`、`pcb_writer.py`、`eprj3_bridge.py`、`bom_optimizer.py` | 零依赖解析与事务写回 `.eprj3` / `.epro2` |
 
 ---
 
-## 一、快速安装（1 分钟零门槛复现）
+## 三、快速安装（1 分钟零门槛复现）
 
 前置环境：**Python >= 3.11**、**Node.js >= 18**（用于调用内置官方 `easyeda-eprj3` 校验与 DRC 脚本）、推荐包管理器 [`uv`](https://docs.astral.sh/uv/)（也支持 `pip`）。
 
@@ -89,15 +131,14 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 
 ---
 
-## 二、4 套可运行开源 `.eprj3` 测试案例与预期结果
+## 四、4 套可运行开源 `.eprj3` 测试案例与预期结果
 
 > 全部案例位于 `examples/`，均为 100% 开源原创 `.eprj3` 工程，可直接用嘉立创 EDA 专业版打开编辑。所有命令已与 `scripts/run_competition_cases.py` 及 CI 回归严格对齐。
 
-### 案例 1：Type-C 5V / 锂电 555 呼吸灯板（正常流 · 阻抗求解 + 追网 + 显式落笔与离线 iBOM）
+### 案例 1：Type-C 5V / 锂电 555 呼吸灯板（阻抗求解 + 追网 + 显式落笔与离线 iBOM）
 
 - **工程路径**：[`examples/case1-555-typec-breath-led/board_eprj3`](examples/case1-555-typec-breath-led/board_eprj3)
-- **说明**：历史 `auto-layout` 已在 `v7.0` 刻意移除（调用退出码 `2`），案例 1 已切换为 `v7.0+` 现役自主路径：`impedance` → `signal` → `draw-pcb`（写分色与 `L2` 地铺铜并重开回读）→ `pcb-audit` + `ibom`。
-- **运行命令**（可先通过 `run_competition_cases.py` 一键跑通，或逐条执行）：
+- **运行命令**：
   ```bash
   uv run agent-eda impedance --stackup JLC04161H-7628
   uv run agent-eda signal --path examples/case1-555-typec-breath-led/board_eprj3 --pin U1.3 --hops 2
@@ -107,165 +148,83 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
     --out out/case1_authored
   uv run python scripts/run_competition_cases.py --out-dir out/competition_demo
   ```
-- **预期结果**（对应 `competition_cases_summary.json` 中 `case1_555_agent_authored`）：
-  - `stackup_50ohm_cpwg_mil`: `13.26`（`JLC04161H-7628` `50Ω CPWG` 线宽）
-  - `signal_start_net`: `"PWM_OUT"`
-  - `added_pours`: `1`（显式写入 `L2` 完整 `GND` 铺铜 `POUR_L2_GND_DEMO`），并应用网络分色
-  - `passed`: `true`，产出 `out/competition_demo/case1_pcb_audit.svg` 与零 CDN 离线 `out/competition_demo/case1_ibom.html`。
-
----
+- **预期结果**：`stackup_50ohm_cpwg_mil = 13.26`、`signal_start_net = "PWM_OUT"`、`added_pours = 1`、`passed = true`，产出 `case1_pcb_audit.svg` 与零 CDN `case1_ibom.html`。
 
 ### 案例 2：四层 MCU 通信控制板（正常 + 异常埋坑对照 · 红圈 DFM/EMC 审计与 BOM 省费）
 
-- **工程路径**：
-  - 异常埋坑版：[`examples/case2-4layer-mcu-emc-audit/faulty_board`](examples/case2-4layer-mcu-emc-audit/faulty_board)（故意埋设典型烧板/烧钱硬伤）
-  - 局部修复版：[`examples/case2-4layer-mcu-emc-audit/fixed_board`](examples/case2-4layer-mcu-emc-audit/fixed_board)
-- **运行命令**：
-  ```bash
-  uv run agent-eda review --path examples/case2-4layer-mcu-emc-audit/faulty_board --out-dir out/case2_faulty
-  uv run agent-eda review --path examples/case2-4layer-mcu-emc-audit/fixed_board  --out-dir out/case2_fixed
-  ```
-- **预期结果对照**（实测与 `competition_cases_summary.json` 严格一致）：
+- **工程路径**：[`faulty_board`](examples/case2-4layer-mcu-emc-audit/faulty_board) / [`fixed_board`](examples/case2-4layer-mcu-emc-audit/fixed_board)
+- **预期结果对照**：
 
 | 审计维度 | `faulty_board`（埋坑版实测） | `fixed_board`（修复版实测） |
 | :--- | :--- | :--- |
-| **综合签核 `passed`** | `false`（精准拦截） | `false`（诚实拦截剩余 `5` 处 `S4_SILK_OVER_PAD` 丝印压焊盘） |
-| **反向物理 `ADC` 分压** | `1` Error：`R1/R2=10k/10k` 导致 `MCU_ADC0 = 12.0V` 烧毁 IO | **`0` Error**：`100k/10k` 分压 `2.182V <= 3.35V` |
-| **立创 SMT 基础库省费** | 检出 4 颗扩展库阻容，提示可省换料费 **`¥80.0`** | **`¥0.0`** 可省项 |
-| **10 门禁 PCB 红圈审计** | **`8` Error + `6` Warning**（内层违规走线、`X1` 误挖 `L2_GND`、`18/8mil` 收费微孔、阻焊堤/间距/扇出硬伤） | **`0` Error** |
-| **IPC-2152 电源完整性** | **`1` Warning**：`VDD24V` `8.0mil` 咽喉（`1.02A < 2.5A`，`84.5mV`） | **`0` Warning** |
-| **官方 `eprj3` 4 门禁** | `false` | **`true`（`validate / erc / lint / drc` 全通）** |
+| **综合签核 `passed`** | `false`（精准拦截） | `false`（诚实拦截剩余 `5` 处 `S4_SILK_OVER_PAD`） |
+| **反向物理 `ADC` 分压** | `1` Error：`MCU_ADC0 = 12.0V` 烧毁 IO | **`0` Error**：`2.182V <= 3.35V` |
+| **立创 SMT 基础库省费** | 提示可省换料费 **`¥80.0`** | **`¥0.0`** |
+| **PCB 红圈审计** | **`8` Error + `6` Warning** | **`0` Error** |
+| **IPC-2152 电源完整性** | **`1` Warning**：`VDD24V` `8.0mil` 咽喉 | **`0` Warning** |
+| **官方 `eprj3` 4 门禁** | `false` | **`true`** |
+
+### 案例 3：开源 STM32F407 工业 IO 模块（局部 SPICE + PR 铜皮 Diff + C11 固件交接）
+
+- 导出现场 `3` 元件局部 RC 滤波 `.cir` 网表（`R1=100k`, `R2=10k`, `C1=100nF`）；检出新增 `R3`（`120Ω`）、`C1`（`100nF -> 1uF`）与 `5` 条新增铜皮；导出 `STM32F407ZET6` `board_pins.h` 并过 `gcc -std=c11 -Werror`。
+
+### 案例 4：开源四层工业 IoT 射频/安规板（四阶签核 + 缝合地孔 + 显式丝印修正）
+
+- `before_signoff` 拦下 `9` 项硬伤（RF 残桩、`<3W` 串扰、收费微孔、`11` 处丝印、`1` 块浮空铜皮）；`ground-stitch` 补齐 `60` 颗免费地孔并显式修正丝印后 **`after_passed = true`（`0 Error / 0 Warning`）**。
 
 ---
 
-### 案例 3：开源 STM32F407 工业 IO 模块（局部 SPICE 仿真 + PR 铜皮 Diff + C11 固件交接）
-
-- **工程路径**：[`examples/case3-industrial-io-spice-handoff/rev_a`](examples/case3-industrial-io-spice-handoff/rev_a) 与 [`rev_b`](examples/case3-industrial-io-spice-handoff/rev_b)
-- **运行命令**：
-  ```bash
-  uv run agent-eda spice --project examples/case3-industrial-io-spice-handoff/rev_a \
-    --focus-net MCU_ADC0 --stim-net VDD24V --out out/case3_adc_filter.cir
-  uv run agent-eda diff --old examples/case3-industrial-io-spice-handoff/rev_a \
-    --new examples/case3-industrial-io-spice-handoff/rev_b --svg out/case3_diff.svg
-  uv run agent-eda handoff --project-path examples/case3-industrial-io-spice-handoff/rev_b \
-    --out-dir out/case3_handoff --project open_io_node
-  ```
-- **预期结果**：
-  - `spice`：从 `.eprj3` 自动切片导出 **`3`** 元件局部 RC 滤波网表（`R1=100k`, `R2=10k`, `C1=100nF`）并合成 `VDD24V` 激励；
-  - `diff`：检出新增器件 **`R3`**（`120Ω` CAN 终端）、`C1` 属性变更（`100nF -> 1uF`）与 **`5`** 条新增铜皮，生成红绿对照 `out/case3_diff.svg`；
-  - `handoff`：识别主控 **`STM32F407ZET6`** 及 **`5`** 根有效业务引脚，输出 `hardware_spec.json`、`board_pins.h` 与 `pcb_constraints.json`。
-
----
-
-### 案例 4：开源四层工业 IoT 射频/安规板（四阶量产签核 + 一键缝合地孔 + 显式丝印修正）
-
-- **工程路径**：[`examples/case4-4layer-industrial-signoff/before_signoff`](examples/case4-4layer-industrial-signoff/before_signoff) 与 [`after_signoff`](examples/case4-4layer-industrial-signoff/after_signoff)
-- **运行命令**：
-  ```bash
-  uv run agent-eda signoff --path examples/case4-4layer-industrial-signoff/before_signoff \
-    --rf-width 13.5 --svg out/case4_before_4layer.svg
-  uv run agent-eda ground-stitch --path out/case4_after_stitched
-  # 随后由 draw-pcb 显式传入无撞丝印坐标修正并复检（已集成在 run_competition_cases.py）
-  uv run python scripts/run_competition_cases.py --out-dir out/competition_demo
-  ```
-- **预期结果**：
-  - `before_signoff` 精准拦下 **`9`** 项硬伤：`1` 处 `70 mil` 射频开路残桩、`1` 组长距离 `< 3W` 平行串扰、`1` 颗收费微孔、`11` 处丝印压盘/出框/倒置与 `1` 块 `0-via` 浮空铺铜；
-  - `ground-stitch` 自动补齐 **`60`** 颗免费规格 `24.2/12.1 mil` 地孔（含高速伴随回流孔），经 `draw-pcb` 显式调整丝印后 **`silk_issues_after_remediation = 0`**，二次复检 **`after_passed = true`（`0 Error / 0 Warning`）** 并产出 `case4_before_4layer.svg` / `case4_after_4layer.svg`。
-
----
-
-## 三、核心架构与 `47` 现役 MCP 能力总览
+## 五、核心架构与 `47` 现役 MCP 能力总览
 
 | 核心引擎 / 命令 | 所属阶段与解决的硬件工程痛点 |
 | :--- | :--- |
-| **`roadmap` / `detect` / `init` / `impedance`** | `Phase 0` 进度分流、规则装填（禁调客户端自动布局/布线）与 **`22` 套嘉立创真实叠层**电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 电源压降审计 `pi-audit` |
-| **`parts` / `lcsc-pins` / `sch-build` / `sch-patch`** | 查询立创基础库与官方 `SYS_LIB` 真实物理引脚（绝不伪造顺序假引脚）、实时自动补水缓存、自适应 A4/A3 Carbon 原理图构建与零漂移增量 ECO 改版 |
-| **`sch-compose` / `sch-audit` / `sch-panel` / `sch-annotate`** | **0-Token 原理图确定性排布尺子（`Wave 7.4`）**（同框短直实连 + 跨框语义短标 + ESD/Type-C 双侧无绕环）+ **`G_SCH1..19` 工艺硬门禁**（含空白框 `G_SCH17`、穿虚线框 `G_SCH18`、交叉与绕环 `G_SCH19`）+ 右侧图外红框 PCB 建议面板与教材级双分支标注 |
-| **`signal` / `draw-sch` / `draw-pcb` / `pcb-ruler`** | **新一代 Agent 自主画板主链路**：跨串联追网、显式坐标/走线/过孔/铺铜/板槽/板框/丝印落笔与回读，以及 **8+ 大确定性 PCB 制图尺子**（`diff_pair` / `bga_fanout` / `corridor` / `bus_river` / `diff_bundle` / `power_fanout` / `via_fence` / `gloss` / `bundle_inspect` / `place_array`） |
-| **`pinmux-check` / `pin-swap` / `workflow-check`** | 手册真值表 PinMux 严苛自愈、`EXTI`/AF 等价类安全换脚与 11 阶防呆状态机门禁 |
-| **`review` / `audit` / `physics` / `bom-optimize` / `pcb-audit`** | 单次解析 `<1s` 全栈体检：四阶轨压传播与耐压/Type-C `CC 5.1kΩ` 验算、四类可复用模块契约（W6）、基础库省 `¥20/种` 优化、**`P1..P21`（含 `P18` 差分、`P20` 45° 美学、`P21` IPC-7351 布局净距与 M3 禁布环）**编号红圈 SVG |
-| **`signoff` / `ground-stitch` / `lens` / `tapeout-signoff`** | 六重量产物理签核（RF 残桩、3W 串扰、免费孔与绿油桥、丝印 6 项、浮空铜皮、`Gate S6` 跨分割回流）、缝合地孔、局部显微接触表、**RS-274X/Excellon 实铜矢量 LVS（W2）+ 24 变异体基准 + 三态诚实裁决（`PASS=0/FAIL=1/UNMEASURED=2`）** |
-| **`client-verify` / `client-project` / `client-open`** | 联动嘉立创 EDA 专业版跑原生 `sch-drc` / `pcb-drc`、重铺铜回存、高清 PNG 截图、`--export-fab` 导出真 Gerber/BOM/CPL 及工作区非破坏性打开 |
-| **`spice` / `diff` / `ibom` / `handoff`** | 受控 `ngspice` 数值验收/容差扫描（W4）、带模块契约影响的红绿 PR Diff + `ECO.md`、零 CDN 交互式 `ibom.html`、`BOARD_PINS_SPEC_SHA256` 双向 C11 固件契约 |
-| **`mcp` / `mcp-install`**（`47` 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy / Cursor / Claude / Codex / Antigravity；首推 `eda_signal` / `eda_draw_sch` / `eda_draw_pcb` / `eda_sch_compose` / `eda_pcb_ruler` |
+| **`roadmap` / `detect` / `init` / `impedance`** | `Phase 0` 进度分流、`22` 套嘉立创真实叠层电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 电源压降审计 `pi-audit` |
+| **`parts` / `lcsc-pins` / `sch-build` / `sch-patch`** | 立创基础库与官方 `SYS_LIB` 真实物理引脚、自适应 A4/A3 Carbon 原理图构建与零漂移增量 ECO |
+| **`sch-compose` / `sch-audit` / `sch-panel` / `sch-annotate`** | 0-Token 模块化排布 + **`G_SCH1..19`**（空白框/穿虚线框/交叉绕环）+ 右侧图外红框 PCB 建议面板与教材级标注 |
+| **`signal` / `draw-sch` / `draw-pcb` / `pcb-ruler`** | 自主画板主链路 + **14 模式确定性 PCB 制图尺子**（`place_array` / `place_relative` / `via_pockets` / `qfn_escape` / `diff_pair` / `diff_bundle` / `bga_fanout` / `corridor` / `bus_river` / `power_fanout` / `via_fence` / `prune_redundant` / `gloss` / `bundle_inspect`）+ 护栏外层铺铜与工匠原语 |
+| **`pinmux-check` / `pin-swap` / `workflow-check`** | 手册真值表 PinMux 自愈、`EXTI`/AF 等价类安全换脚与 11 阶防呆状态机 |
+| **`review` / `audit` / `physics` / `bom-optimize` / `pcb-audit`** | 轨压传播与耐压验算、四类模块契约（W6）、基础库省费、**`P1..P25` + `solderability_pad_clearance` + `tall_connector_solder_shadow`** 2D 红框审计 |
+| **`signoff` / `ground-stitch` / `lens` / `tapeout-signoff`** | 六重签核、缝合地孔、局部显微接触表、**RS-274X/Excellon 实铜矢量 LVS（W2）+ 24 变异体基准 + 三态裁决（`0/1/2`）** |
+| **`client-verify` / `client-project` / `client-open`** | 原生 `sch-drc` / `pcb-drc`、重铺铜回存、**4 视角 WebGPU 3D `VERIFIED`**、`--export-fab` 导出真 Gerber/BOM/CPL |
+| **`spice` / `diff` / `ibom` / `handoff`** | 受控 `ngspice` 验收（W4）、红绿 PR Diff + `ECO.md`、零 CDN `ibom.html`、`BOARD_PINS_SPEC_SHA256` C11 契约 |
+| **`mcp` / `mcp-install`**（`47` 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy / Cursor / Claude / Codex / Antigravity |
 
-> 历史自动求解器（`pcb-place` / `pcb-route` / `auto-layout`）已于 `v7.0` 按 [`docs/PLUGIN_AND_BASE_CHARTER.md`](docs/PLUGIN_AND_BASE_CHARTER.md) 物理移除，调用即退出码 `2` 并指引改用自主命令。
+> 历史自动求解器（`pcb-place` / `pcb-route` / `auto-layout`）已于 `v7.0` 按 [`docs/PLUGIN_AND_BASE_CHARTER.md`](docs/PLUGIN_AND_BASE_CHARTER.md) 物理移除，调用即退出码 `2`。
 
 ---
 
-## 四、MCP 一键接入与多模型同任务卡实测
-
-### 1. 一键安全配置（推荐）或手动启动 `47` 工具 stdio MCP Server
+## 六、MCP 一键接入与多模型实测
 
 ```bash
-# 一键原子合并配置（保留原有 MCP 服务；支持 workbuddy / cursor / claude / codex / antigravity / all）
 uv run agent-eda mcp-install --client cursor --dry-run
 uv run agent-eda mcp-install --client workbuddy
-```
-
-手动配置示例：
-
-```json
-{
-  "mcpServers": {
-    "agent-eda-flow": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/agent-eda-flow", "run", "agent-eda", "mcp"]
-    }
-  }
-}
-```
-
-### 2. 多模型兼容验证（详见 [evals/RESULTS.md](evals/RESULTS.md)）
-
-- **现行 `Wave 7.4`（`47` 工具）离线契约**：`validate-schemas`（OpenAI / Anthropic / Gemini **`47/47/47`** 零违例）与 `deterministic-mcp`（6 项无自动求解器任务卡 **`6/6 PASS`**）均已通过。
-- **历史 `v1.9.0` 真实 API 基线**：曾实测 5 家旗舰模型（`deepseek-v4-pro` / `qwen4-max` / `glm-5.4` / `minimax-m4` **`6/6 PASS`**，`kimi-k3.1-pro` `5/6`），原始 JSON 证据保留在 `evals/results/`，绝不混用版本冒充。
-
-```bash
 uv run python evals/multi_model_bench.py --mode validate-schemas
 uv run python evals/multi_model_bench.py --mode deterministic-mcp --save
 ```
 
+- **现行 `Wave 7.6.1`（`47` 工具）离线契约**：`validate-schemas`（OpenAI / Anthropic / Gemini **`47/47/47`** 零违例），`deterministic-mcp`（6 项无自动求解器任务卡 **`6/6 PASS`** @ `bb43ad1`），**9/9 开源标杆板 `delta = +0` 零回归**。
+- **历史 `v1.9.0` 真实 API 基线**：保留 5 家旗舰模型原始 JSON 证据（`deepseek-v4-pro` / `qwen4-max` / `glm-5.4` / `minimax-m4` **`6/6 PASS`**，`kimi-k3.1-pro` `5/6`），详见 [evals/RESULTS.md](evals/RESULTS.md)。
+
 ---
 
-## 五、嘉立创 EDA 专业版伴生扩展（`extension/` · `v4.0.0`）
+## 七、嘉立创 EDA 专业版伴生扩展（`extension/` · `v4.0.0`）
 
-定位为 Agent 的「精准可控的手 + 实时真实的眼」（[`extension/`](extension/README.md)）：默认纯离线零权限即用，支持**画布选中件透视、一键 DRC/DFM/省费体检、画布标红与安全微修、22 套嘉立创真实叠层阻抗速算写规则、避障地孔/禁铺区/排针标脚、原理图防呆与 C11 `board_pins.h` 导出（全操作可回退）**；可选配对本机 `AgentEDA Studio / MCP`（`127.0.0.1`），开启立创官方库 1 秒直连反向 RPC 加速桥与双向 `.epro2` 副本同步（同样禁用自动布线）。
+定位为 Agent 的「精准可控的手 + 实时真实的眼」（[`extension/`](extension/README.md)）：默认纯离线零权限即用，支持选件透视、一键 DRC/DFM/省费体检、画布标红与安全微修、22 套叠层阻抗规则、避障地孔/禁铺区/排针标脚、原理图防呆与 `board_pins.h` 导出；可选配对本机 `127.0.0.1` Studio/MCP 反向 RPC 加速桥。
 
 ```bash
-# 从 Python 引擎单源同步数据、校验规范并打包 extension/dist/agent-eda-flow-companion-4.0.0.eext
 uv run python scripts/build_extension.py
-# 本地导入：嘉立创 EDA 专业版 -> 顶部菜单「高级(A)」->「扩展管理器(E)...」->「导入」
+# 输出：extension/dist/agent-eda-flow-companion-4.0.0.eext
 ```
 
 ---
 
-## 六、开源硬件工程与四层板 EMC 实战宝典（16 篇实战手册 + Agent Skill）
+## 八、开源硬件工程与四层板 EMC 实战宝典（16 篇实战手册 + Agent Skill）
 
-本仓库在 [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 完整开源了 16 篇硬件工程与嘉立创 EDA 自动化实战手册（8 篇原理图 `SCH-00..07` + 6 篇四层板 `PCB-01..06` + [布局布线工作流](skills/agent-eda-flow/references/pcb-design-workflow.md) + [官方资料索引](skills/agent-eda-flow/references/pcb-design-sources.md)）：
-
-- **Skill 总入口**：[`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)
-
-| 编号 | 实战手册 | 核心干货 |
-| :---: | :--- | :--- |
-| **SCH-00** | [从零设计标准外围电路与绘制整板原理图完整专家篇](skills/agent-eda-flow/references/sch-00-peripheral-design-and-schematic-sop.md) | Datasheet 五站取数法、系统三张总账、IC 六层标准外围壳、10 阶段 SOP 与五表冻结模板 |
-| **SCH-01** | [环境防掉线与嘉立创 EDA V4 批量 SDK 模板](skills/agent-eda-flow/references/sch-01-v4-batch-sdk-crystal-and-bento-frames.md) | 跨页连接符左右旋转角真值表、四脚晶振函数、`#000000` 黑虚线框零溢出断言 |
-| **SCH-02** | [原理图版式风格与零重叠几何算法](skills/agent-eda-flow/references/sch-02-bento-layout-style-and-zero-overlap.md) | 七大工程版式规范、棋盘大格满铺包络公式、4 脚晶振对角 4×独立 `GND` 画法 |
-| **SCH-03** | [真实制板级硬件电路审查清单（国标 EMC & DFM）](skills/agent-eda-flow/references/sch-03-industrial-emc-dfm-review-checklist.md) | `24V` 三级防浪涌、LDO 稳环与假负载、续流二极管耐压、常用外设死穴勘误 |
-| **SCH-04** | [嘉立创 LCSC 器件标准化与封装引脚核验手册](skills/agent-eda-flow/references/sch-04-lcsc-standardization-and-pin-verification.md) | 系统库量产标准件速查、射频 `DNP`/测试点/Mark 点零告警配方与封装防贴反规则 |
-| **SCH-05** | [原理图右侧图框外虚线框 PCB 布局建议面板规范](skills/agent-eda-flow/references/sch-05-offsheet-pcb-layout-callout-panel.md) | 不改 A4/A3 图框，在 `x = sheet_w + 60` 绘制 `#D60000` 位号级 PCB 布局走线约束面板 |
-| **SCH-06** | [EasyEDA Pro 原理图重绘、四边换脚与同步 13 大避坑实录](skills/agent-eda-flow/references/sch-06-easyeda-schematic-and-sync-pitfalls.md) | `SYS_LIB` 脏库过滤、多子块主控改脚、跨页符先落符后连线、`doc reload` 防回滚 |
-| **SCH-07** | [双分支物理隔离 A2/A1 四色教材级原理图精讲标注规范](skills/agent-eda-flow/references/sch-07-dual-branch-textbook-annotation.md) | 无损扩 `A2/A1` 讲义走廊、四色等高卡片、`electrical_changes == 0` 熔断锁 |
-| **PCB-01** | [四层板叠层架构、功能分区与 MCU 四边零交叉换脚黄金准则](skills/agent-eda-flow/references/pcb-01-4layer-stackup-zoning-and-mcu-pinswap.md) | `L1-GND-PWR-L4` 全正片叠层、P0~P7 冲突裁决、7 区隔离与 MCU 动态换脚 |
-| **PCB-02** | [晶振（ST `AN2867`）与开关电源电感（TI `SLVA477`）四层禁布区规范](skills/agent-eda-flow/references/pcb-02-an2867-crystal-and-buck-inductor-keepouts.md) | `L1 no-pours` 透出绿色 `L2_GND`，严禁挖穿 `L2_GND` 保 100% 实心法拉第屏蔽 |
-| **PCB-03** | [高速差分线、RMII、`50Ω` CPWG 射频零残桩与 EMC 走线铁律](skills/agent-eda-flow/references/pcb-03-highspeed-diff-rmii-rf-50ohm-cpwg.md) | `7628` vs `3313` 真 `50Ω` CPWG、RMII 串阻位置、TVS 穿焊盘与换层伴随回流地孔 |
-| **PCB-04** | [工业接口防护、`220VAC` 高压爬电开槽与「共地光耦禁割地槽」避坑](skills/agent-eda-flow/references/pcb-04-industrial-surge-220vac-creepage-and-opto.md) | `24V` 隔离链、`220VAC` 四层齐平铣槽安规屏障、共地光耦禁割 `L2_GND` |
-| **PCB-05** | [嘉立创 EDA 自动化 PCB 布局、`Region` 禁布区与离线丝印三维求解](skills/agent-eda-flow/references/pcb-05-automated-pcb-keepouts-and-silkscreen.md) | 移件先删旧线防劈分残桩、四层 `Region` CLI 配方与离线丝印三维避障定理 |
-| **PCB-06** | [四层板 EMC 关键网先行、混合自动布线与零 DRC 铺铜闭环手册](skills/agent-eda-flow/references/pcb-06-4layer-emc-routing-pours-and-zero-drc.md) | 双外层正交分流、四步 `45°` 清洗及 SI/PI/SMT 实证避坑 |
+完整开源于 [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md)（`SCH-00..07` + `PCB-01..06` + [布局布线工作流](skills/agent-eda-flow/references/pcb-design-workflow.md) + [官方资料索引](skills/agent-eda-flow/references/pcb-design-sources.md)）。
 
 ---
 
-## 七、测试与质量门禁
+## 九、测试与质量门禁（Wave 7.6.1 实跑）
 
 ```bash
 uv sync --extra dev
@@ -277,14 +236,18 @@ uv run python evals/multi_model_bench.py --mode validate-schemas
 uv run python evals/multi_model_bench.py --mode deterministic-mcp
 ```
 
-GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 **Ubuntu + Windows** 双平台自动运行：官方 `easyeda-eprj3 v2.2.11` 节点测试、`ruff` 静态检查、全量 `pytest`（630+ 用例，含干净仓脱敏/相对链接/三态裁决/W0–W6/`G_SCH1..19`/`P18–P21`）、`signal`/`draw-sch`/`draw-pcb` 端到端链路、4 套参赛 `.eprj3` 案例、`gcc -std=c11 -Werror` 编译校验 `board_pins.h` 与 47 工具 MCP 三端 Schema 验证。
+- `ruff check src tests evals scripts`：**`All checks passed!`**
+- `pytest -q`：**`669 passed, 2 skipped, 0 failed`**（`671` total）
+- `validate-schemas`：**`47/47/47` · `0` violations**；`deterministic-mcp`：**`6/6 PASS`**（`47` tools @ `bb43ad1`）
+- `AGENTS.md` 体积：**`8,039 B`**（`<= 8,192 B` 约束以内）
+- GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 **Ubuntu + Windows** 双平台自动运行全量测试、端到端链路、`gcc -std=c11 -Werror` 编译校验与 47 工具 MCP 三端 Schema 验证。
 
-## 八、现有限制（坦诚边界）
+## 十、现有限制（坦诚边界）
 
-1. 本工具刻意**不做一键黑盒自动布线**；复杂多层板仍需工程师或 Agent 配合 `sch-compose` / `pcb-ruler` 分步决策与审图。
-2. 实时 `SYS_LIB` 真引脚内省、重铺铜、高清 PNG 与原生 `sch-drc` / `pcb-drc` 需本机安装嘉立创 EDA 专业版（`lceda-pro`）；纯离线环境下可完整使用 `.eprj3` 读写、`G_SCH` / `P` 系列审计、SPICE、Diff 与 `board_pins.h` 交接。
+1. 本工具刻意**不做一键黑盒自动布线**；复杂多层板仍需工程师或 Agent 配合 `sch-compose` / `pcb-ruler` 分步决策与审图，并遵守连续 3 轮 `<1%` 平台期止损铁律。
+2. 实时 `SYS_LIB` 真引脚内省、重铺铜、WebGPU 3D/2D 截图与原生 `sch-drc` / `pcb-drc` 需本机安装嘉立创 EDA 专业版（`lceda-pro`）；纯离线环境可完整使用 `.eprj3` 读写、`G_SCH` / `P` 系列审计、SPICE、Diff 与 `board_pins.h` 交接。
 3. 外部 Gerber/Excellon 多边形实铜 LVS 需安装可选 `geometry`（Shapely）依赖；未安装时诚实返回 `UNMEASURED`（退出码 `2`）。
-4. 12 层泰山派 RK3588 开源网表压测中，47 页原理图已满板零错，12L PCB 目前停在阶段 3A（`409/1,010` 网 `0` 短路），尚未完成整板终签。
+4. 12 层泰山派 RK3588 压测中，47 页原理图已满板零错，12L PCB 阶段 3A `683/1,010`（阶段 3B `688/1,010`），纯通孔体系下剩余 `327` / `322` 网分阶段推进中，**尚未宣称整板完结投板**。
 
 ---
 

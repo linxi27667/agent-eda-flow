@@ -1,5 +1,7 @@
 # Datasheet and assembly quality gates
 
+> **Wave 7.6.1 Alignment Note (`v2.0.0` · `47` MCP)**: Legacy `pcb-place` / `pcb-route` auto-solver commands shown in older examples below were physically removed in `v7.0` (they now exit `2`). For active Wave 7.6.1 authoring, use `signal`, `sch-compose`, `draw-sch`, `pcb-ruler` (14 deterministic modes incl. `place_array`, `place_relative`, `via_pockets`, `prune_redundant`, `qfn_escape`), and `draw-pcb`, then run `pcb-audit` (`P1..P25`, incl. Wave 7.5 3-layer envelope `P21`, rounded-outline `P22`, bottom silk `mirror=True`, health profile `P23–P25`, and Wave 7.6.1 `solderability_pad_clearance` + `tall_connector_solder_shadow`), `outer_layer_gnd_pour: "guarded"`, `client-verify` (`review_3d: VERIFIED`), and `tapeout-signoff --require-full-fab` (Shapely RS-274X copper LVS). See [`AGENT_DRAWING.md`](AGENT_DRAWING.md) for the live authoring workflow.
+
 Use this entry for a new board intended to be reviewed for fabrication. `roadmap` and MCP `eda_get_roadmap` report the loaded package path, Git commit and implementation digest. Confirm the target board separately from the output directory. Keep a library reference and any existing EasyEDA project read-only. Use a fresh candidate directory, outside the repository and the knowledge vault. Legacy specs remain usable for old examples, migrations and reproduction. They cannot establish a datasheet-profile pass.
 
 ## Review the input
@@ -19,8 +21,11 @@ uv run agent-eda quality-check --design <sch_spec.json>
 uv run agent-eda sch-build --spec <sch_spec.json> --out-dir <empty-candidate>
 uv run agent-eda quality-check --path <candidate>
 uv run agent-eda workflow-check --path <candidate>
-uv run agent-eda pcb-place --path <candidate> --plan <board-plan.json>
-uv run agent-eda pcb-route --path <candidate> --plan <board-plan.json> --engine builtin
+uv run agent-eda signal --path <candidate> --pin U1.1
+uv run agent-eda pcb-ruler --spec <ruler-spec.json>
+uv run agent-eda draw-pcb --path <candidate> --patch <actions.json> --out <next-candidate>
+uv run agent-eda pcb-audit --path <next-candidate>
+uv run agent-eda client-verify --path <next-candidate> --pcb-drc --export-fab <fab-dir>
 ```
 
 `SPEC_PASS` only covers input. `PASS` from the readback checks the persisted geometric schematic netlist and PCB pad nets against spec, verifies each component's `partId` against the actual symbol's `PART` records, compares footprint artwork and printed refdes, and checks mandatory pair wires. The curated electrical rules currently cover ESP32-S3 external boot Flash, PN532 clock, TPS7A4700 ANY-OUT and the TPS54360 asynchronous buck reference circuit. A valid source hash establishes the integrity of the exact document passed for review. Engineer review still establishes pin function, source applicability, margins, timing, limits and any requirements beyond the implemented rules.
