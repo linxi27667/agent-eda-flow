@@ -2293,6 +2293,48 @@ def _save_pins_cache(cache: dict[str, Any]) -> None:
         pass
 
 
+_PKG_ENVELOPE_EST_TABLE_MIL: tuple[tuple[re.Pattern[str], tuple[float, float], tuple[float, float]], ...] = (
+    (re.compile(r"(?:^|[RCFL_\-])01005(?:\b|_)", re.I), (15.7, 7.9), (20.0, 9.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0201(?:\b|_)", re.I), (23.6, 11.8), (49.0, 30.8)),
+    (re.compile(r"(?:^|[RCFL_\-])0402(?:\b|_)", re.I), (39.4, 19.7), (68.8, 39.3)),
+    (re.compile(r"(?:^|[RCFL_\-])0603(?:\b|_)", re.I), (63.0, 31.5), (92.0, 48.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0805(?:\b|_)", re.I), (78.7, 49.2), (114.0, 66.0)),
+    (re.compile(r"(?:^|[RCFL_\-])1206(?:\b|_)", re.I), (126.0, 63.0), (160.0, 78.0)),
+    (re.compile(r"(?:^|[RCFL_\-])1210(?:\b|_)", re.I), (126.0, 98.4), (160.0, 112.0)),
+    (re.compile(r"DFN[-_]?1006", re.I), (39.4, 23.6), (48.0, 30.0)),
+    (re.compile(r"SOD[-_]?323", re.I), (66.9, 49.2), (108.0, 56.0)),
+    (re.compile(r"SOD[-_]?123", re.I), (106.3, 63.0), (152.0, 72.0)),
+    (re.compile(r"SOT[-_]?23[-_]?[56]", re.I), (114.2, 63.0), (122.0, 118.0)),
+    (re.compile(r"SOT[-_]?23", re.I), (114.2, 51.2), (122.0, 102.0)),
+    (re.compile(r"SOIC[-_]?8", re.I), (208.7, 208.7), (215.0, 260.0)),
+    (re.compile(r"MSOP[-_]?10", re.I), (118.1, 118.1), (124.0, 150.0)),
+)
+
+
+def estimate_ipc_envelope_for_footprint(footprint_name: str | None) -> dict[str, Any]:
+    """Return an honest `estimated_ipc_package` local envelope (or UNMEASURED if unknown)."""
+    fp = str(footprint_name or "").strip()
+    for pat, (bw, bh), (sw, sh) in _PKG_ENVELOPE_EST_TABLE_MIL:
+        if pat.search(fp):
+            return {
+                "body_bbox_local_mil": [round(-0.5 * bw, 2), round(-0.5 * bh, 2), round(0.5 * bw, 2), round(0.5 * bh, 2)],
+                "silk_bbox_local_mil": [round(-0.5 * sw, 2), round(-0.5 * sh, 2), round(0.5 * sw, 2), round(0.5 * sh, 2)],
+                "origin_to_edge_mil": {
+                    "left": round(0.5 * bw, 2),
+                    "right": round(0.5 * bw, 2),
+                    "bottom": round(0.5 * bh, 2),
+                    "top": round(0.5 * bh, 2),
+                },
+                "envelope_source": "estimated_ipc_package",
+            }
+    return {
+        "body_bbox_local_mil": None,
+        "silk_bbox_local_mil": None,
+        "origin_to_edge_mil": None,
+        "envelope_source": "UNMEASURED",
+    }
+
+
 def _build_live_pin_response(ident: str, val_raw: dict[str, Any], source_tag: str) -> dict[str, Any]:
     pins_merged, sub_parts_sum, mp_warns = _merge_syslib_multipart_pins(val_raw)
     fp_obj = val_raw.get("footprint") if isinstance(val_raw.get("footprint"), dict) else {}
@@ -2317,6 +2359,7 @@ def _build_live_pin_response(ident: str, val_raw: dict[str, Any], source_tag: st
         "pin_count": p_cnt,
         "pinCount": p_cnt,
         "pins": pins_merged,
+        **estimate_ipc_envelope_for_footprint(meta["footprint_title"] or meta["footprintName"] or meta["supplierFootprint"]),
     }
     if sub_parts_sum:
         res_obj["sub_parts"] = sub_parts_sum
@@ -2358,11 +2401,13 @@ def _lookup_2pin_passive_fastpath(ident: str) -> dict[str, Any] | None:
                     "pin_count": 2,
                     "pinCount": 2,
                     "pins": [{"num": "1", "name": "1", "side": "left"}, {"num": "2", "name": "2", "side": "right"}],
+                    **estimate_ipc_envelope_for_footprint(pt.get("footprint")),
                 }
     return None
 
 
 def _snapshot_pin_response(cached: dict[str, Any], *, source: str) -> dict[str, Any]:
+    fp_hint = cached.get("footprintName") or cached.get("autoFootprint") or ""
     return {
         "ok": True,
         "source": source,
@@ -2374,6 +2419,7 @@ def _snapshot_pin_response(cached: dict[str, Any], *, source: str) -> dict[str, 
         "pin_count": len(cached.get("pins") or []),
         "pinCount": len(cached.get("pins") or []),
         "pins": cached.get("pins") or [],
+        **estimate_ipc_envelope_for_footprint(fp_hint),
     }
 
 
@@ -3877,6 +3923,89 @@ def _run_post_rebuild_island_pruning_pass(
     }
 
 
+def _easyeda_lock_busy(lock_path: Path | None = None) -> tuple[bool, str | None]:
+    lp = lock_path or (Path.home() / ".easyeda_client.lock")
+    if not lp.exists():
+        return False, None
+    try:
+        content = lp.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        content = "(unreadable)"
+    return True, f"Client lock active at {lp}: {content[:120]}"
+
+
+def capture_3d_views(
+    project_dir: Path,
+    out_dir: Path,
+    *,
+    views: list[str] | tuple[str, ...] = ("top", "bottom", "iso"),
+    camera_dist: float = 220.0,
+    settle_ms: int = 2500,
+    pose_settle_ms: int = 800,
+    lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export real EasyEDA Pro V4.1.128 3D preview screenshots (`top`, `bottom`, `iso`).
+
+    Honesty guarantee: NEVER fabricates PASS when headless, locked, or missing 3D WebGL camera API —
+    always returns `status: "3D_UNVERIFIED"` with the exact factual blocker reason.
+    """
+    pdir = project_dir.resolve()
+    busy, busy_reason = _easyeda_lock_busy(lock_path)
+    if busy:
+        return {"ok": False, "status": "3D_UNVERIFIED", "reason": busy_reason, "views": {}}
+    doc_check = client_doctor()
+    if not doc_check.get("ok"):
+        return {
+            "ok": False,
+            "status": "3D_UNVERIFIED",
+            "reason": "EasyEDA Pro Desktop Client is not installed or unavailable.",
+            "views": {},
+        }
+    import base64
+
+    res = run_native_board_action(
+        pdir,
+        "capture-3d",
+        {
+            "views": list(views),
+            "cameraDist": float(camera_dist),
+            "settleMs": int(settle_ms),
+            "poseSettleMs": int(pose_settle_ms),
+        },
+    )
+    val = res if isinstance(res, dict) else {}
+    raw_views = val.get("views") if isinstance(val.get("views"), dict) else {}
+    out_dir_p = out_dir.resolve()
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    saved_views: dict[str, Any] = {}
+    for vname, vobj in raw_views.items():
+        if isinstance(vobj, dict) and isinstance(vobj.get("base64"), str) and vobj["base64"]:
+            fp = out_dir_p / f"pcb_3d_{vname}.png"
+            data = base64.b64decode(vobj["base64"])
+            fp.write_bytes(data)
+            blank_st = inspect_screenshot_blank_status(fp)
+            saved_views[vname] = {"file": str(fp), "size": len(data), "blank_status": blank_st}
+        else:
+            saved_views[vname] = vobj if isinstance(vobj, dict) else {"error": str(vobj)}
+
+    verified_ok = bool(
+        val.get("status") == "VERIFIED"
+        and "top" in saved_views
+        and "bottom" in saved_views
+        and saved_views["top"].get("file")
+        and saved_views["bottom"].get("file")
+        and not (saved_views["top"].get("blank_status") or {}).get("is_blank")
+        and not (saved_views["bottom"].get("blank_status") or {}).get("is_blank")
+    )
+    return {
+        "ok": verified_ok,
+        "status": "VERIFIED" if verified_ok else "3D_UNVERIFIED",
+        "reason": None if verified_ok else (val.get("reason") or "Top/bottom 3D views could not be verified."),
+        "engine": val.get("engine"),
+        "views": saved_views,
+    }
+
+
 def run_client_verification(
     project_dir: Path,
     *,
@@ -3888,6 +4017,7 @@ def run_client_verification(
     export_fab_dir: Path | None = None,
     screenshot_dir: Path | None = None,
     screenshot_doc: str = "both",
+    capture_3d: bool = False,
 ) -> dict[str, Any]:
     """Run real EasyEDA Pro Desktop Client checks (`sch-drc`, `pcb-drc`, `netlist`, `fab`, `screenshot`) on a `.eprj3` folder."""
     pdir = project_dir.resolve()
@@ -4041,6 +4171,16 @@ def run_client_verification(
                 shots["pcb"] = {"error": p_data.get("error") or p_res.get("stderr")}
                 out["ok"] = False
         out["screenshots"] = shots
+
+    if capture_3d and screenshot_dir is not None and screenshot_doc in {"pcb", "both"}:
+        out["review_3d"] = capture_3d_views(pdir, screenshot_dir.resolve())
+    else:
+        out["review_3d"] = {
+            "ok": False,
+            "status": "3D_UNVERIFIED",
+            "reason": "3D top/bottom/iso capture was not executed in this verification run.",
+            "views": {},
+        }
 
     return out
 

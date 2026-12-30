@@ -101,7 +101,11 @@ def resolve_part_by_lcsc_or_id(identifier: str, catalog_path: Path | None = None
     ident_up = ident.upper()
     for item in load_standard_parts(catalog_path).get("parts") or []:
         if item["id"] == ident or str(item.get("lcsc", "")).upper() == ident_up:
-            return item
+            from .eda_client_bridge import estimate_ipc_envelope_for_footprint
+
+            out = dict(item)
+            out.update(estimate_ipc_envelope_for_footprint(item.get("footprint")))
+            return out
     raise KeyError(f"Standard part not found for '{identifier}'")
 
 

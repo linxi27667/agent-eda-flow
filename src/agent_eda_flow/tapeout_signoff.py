@@ -1769,6 +1769,26 @@ def run_tapeout_signoff_file(
         report["unmeasured_gates"].append("EPRJ3_FULL_STACK")
         report["completeness"] = "partial"
     report.update(summary=summary, findings=findings, provenance=provenance)
+    # Explicit 3D physical review status (honest 3D_UNVERIFIED unless real top+bottom 3D views exist)
+    review_3d_status = "3D_UNVERIFIED"
+    review_3d_reason = "No verified real 3D top/bottom preview screenshots attached."
+    cv_report_cand = proj_p.parent / "client_verify_report.json" if proj_p.is_dir() else None
+    if cv_report_cand and cv_report_cand.is_file():
+        try:
+            cv_data = json.loads(cv_report_cand.read_text(encoding="utf-8-sig"))
+            r3 = cv_data.get("review_3d") if isinstance(cv_data, dict) else None
+            if isinstance(r3, dict) and r3.get("status") == "VERIFIED":
+                review_3d_status = "VERIFIED"
+                review_3d_reason = ""
+            elif isinstance(r3, dict) and r3.get("reason"):
+                review_3d_reason = str(r3["reason"])
+        except (OSError, ValueError):
+            pass
+    report["review_3d"] = {
+        "status": review_3d_status,
+        "reason": review_3d_reason or None,
+    }
+    summary["review_3d_status"] = review_3d_status
     if native_batch or release_check:
         from .native_batch import bind_evidence
         bind_evidence(report,proj_p,fab,native_batch,revision,release_check,self_test_golden)

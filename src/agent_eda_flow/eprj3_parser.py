@@ -68,6 +68,16 @@ class PcbComponent:
     add_into_bom: bool = True
     pads: list[PcbPad] = field(default_factory=list)
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    pad_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    body_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    silk_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    pad_bbox_local: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    body_bbox_local: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    silk_bbox_local: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    body_source: str = "pad"
+    silk_source: str = "pad"
+    body_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
+    silk_segments: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -903,6 +913,11 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         fp_holes: list[list[tuple[float, float]]] = []
         fp_outlines: list[list[tuple[float, float]]] = []
         outline_pts: list[tuple[float, float]] = []
+        body_pts_l48: list[tuple[float, float]] = []
+        body_polys_l48: list[list[tuple[float, float]]] = []
+        body_pts_l50: list[tuple[float, float]] = []
+        silk_pts_l34: list[tuple[float, float]] = []
+        silk_segs_l34: list[list[tuple[float, float]]] = []
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
                 title = str(body.get("title") or "")
@@ -1057,8 +1072,28 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                 o_pts = parse_path_points(body.get("path"))
                 if len(o_pts) >= 2:
                     fp_outlines.append(o_pts)
-            elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
-                outline_pts.extend(parse_path_points(body.get("path")))
+            elif rtype in {"POLY", "FILL", "REGION"} and int(body.get("layerId") or 0) in {3, 4, 48, 50}:
+                lid_fp = int(body.get("layerId") or 0)
+                subpaths = parse_path_subpaths(body.get("path"))
+                if not subpaths:
+                    pts_flat = parse_path_points(body.get("path"))
+                    if pts_flat:
+                        subpaths = [pts_flat]
+                for sp in subpaths:
+                    if not sp:
+                        continue
+                    if lid_fp == 48:
+                        body_pts_l48.extend(sp)
+                        if len(sp) >= 3:
+                            body_polys_l48.append(sp)
+                        outline_pts.extend(sp)
+                    elif lid_fp == 50:
+                        body_pts_l50.extend(sp)
+                    else:  # Layer 3 (Top Silk) / Layer 4 (Bottom Silk)
+                        silk_pts_l34.extend(sp)
+                        if len(sp) >= 2:
+                            silk_segs_l34.append(sp)
+                        outline_pts.extend(sp)
         if origin_x != 0.0 or origin_y != 0.0:
             for pd in pads:
                 pd["cx"] -= origin_x
@@ -1069,6 +1104,11 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             fp_holes = [[(hx - origin_x, hy - origin_y) for hx, hy in ring] for ring in fp_holes]
             fp_outlines = [[(hx - origin_x, hy - origin_y) for hx, hy in ring] for ring in fp_outlines]
             outline_pts = [(ox - origin_x, oy - origin_y) for ox, oy in outline_pts]
+            body_pts_l48 = [(ox - origin_x, oy - origin_y) for ox, oy in body_pts_l48]
+            body_polys_l48 = [[(ox - origin_x, oy - origin_y) for ox, oy in ring] for ring in body_polys_l48]
+            body_pts_l50 = [(ox - origin_x, oy - origin_y) for ox, oy in body_pts_l50]
+            silk_pts_l34 = [(ox - origin_x, oy - origin_y) for ox, oy in silk_pts_l34]
+            silk_segs_l34 = [[(ox - origin_x, oy - origin_y) for ox, oy in ring] for ring in silk_segs_l34]
         fp_map[d.uuid] = {
             "title": title,
             "origin_x": origin_x,
@@ -1078,8 +1118,60 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             "holes": fp_holes,
             "outlines": fp_outlines,
             "outline_pts": outline_pts,
+            "body_pts_l48": body_pts_l48,
+            "body_polys_l48": body_polys_l48,
+            "body_pts_l50": body_pts_l50,
+            "silk_pts_l34": silk_pts_l34,
+            "silk_segs_l34": silk_segs_l34,
         }
     return fp_map
+
+
+def _stitch_outline_segments(
+    polylines: Sequence[list[tuple[float, float]]],
+    *,
+    tol: float = 2.0,
+) -> list[tuple[float, float]]:
+    """Greedily stitch separate Layer-11 LINE/ARC/CARC segments into closed rings and return the largest valid loop."""
+    chains = [list(pts) for pts in polylines if len(pts) >= 2]
+    if not chains:
+        return []
+    used = [False] * len(chains)
+    loops: list[list[tuple[float, float]]] = []
+    for start_i in range(len(chains)):
+        if used[start_i]:
+            continue
+        used[start_i] = True
+        ring = list(chains[start_i])
+        while True:
+            head, tail = ring[0], ring[-1]
+            if len(ring) >= 4 and math.hypot(tail[0] - head[0], tail[1] - head[1]) <= tol:
+                break
+            best_j = -1
+            best_rev = False
+            best_d = tol
+            for j, seg in enumerate(chains):
+                if used[j]:
+                    continue
+                d_fwd = math.hypot(tail[0] - seg[0][0], tail[1] - seg[0][1])
+                d_rev = math.hypot(tail[0] - seg[-1][0], tail[1] - seg[-1][1])
+                if d_fwd <= best_d:
+                    best_d, best_j, best_rev = d_fwd, j, False
+                if d_rev <= best_d:
+                    best_d, best_j, best_rev = d_rev, j, True
+            if best_j < 0:
+                break
+            used[best_j] = True
+            seg_next = list(reversed(chains[best_j])) if best_rev else chains[best_j]
+            ring.extend(seg_next[1:])
+        if len(ring) >= 4 and math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) <= max(tol, 3.0):
+            if math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) > 1e-3:
+                ring.append(ring[0])
+            if is_valid_board_outline(ring, min_area_mil2=1.0):
+                loops.append(ring)
+    if not loops:
+        return []
+    return max(loops, key=lambda pts: abs(polygon_signed_area(pts)))
 
 
 def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> ParsedPcb:
@@ -1511,8 +1603,22 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     if outline_candidates:
         explicit_outlines = [c for c in outline_candidates if c[0] == "BOARD_OUTLINE"]
         closed_cands = [c for c in (explicit_outlines or outline_candidates) if is_valid_board_outline(c[2], min_area_mil2=1.0)]
-        if closed_cands:
-            primary = max(closed_cands, key=lambda c: abs(polygon_signed_area(c[2])))
+        stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=3.5)
+        if not stitched_exp:
+            stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=5.5)
+        stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=3.5)
+        if not stitched_all:
+            stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=5.5)
+        area_exp = abs(polygon_signed_area(stitched_exp)) if stitched_exp else 0.0
+        area_all = abs(polygon_signed_area(stitched_all)) if stitched_all else 0.0
+        stitched_best = stitched_all if area_all > area_exp * 1.05 else stitched_exp
+        stitched_area = max(area_exp, area_all)
+        single_best = max(closed_cands, key=lambda c: abs(polygon_signed_area(c[2]))) if closed_cands else None
+        single_area = abs(polygon_signed_area(single_best[2])) if single_best else 0.0
+        if stitched_best and stitched_area > single_area * 1.05:
+            outline_pts = stitched_best
+        elif single_best is not None:
+            primary = single_best
             rc, utoks = inspect_path_geometry(primary[1], allow_arc=True)
             if rc != 1 and "MULTI_RING" not in utoks:
                 outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
@@ -1548,7 +1654,20 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             inherited_fp = str(dev_meta.get("Footprint") or "").strip()
             if inherited_fp and inherited_fp in fp_lookup:
                 fp_uuid = inherited_fp
-        fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "vias": [], "outline_pts": []})
+        fp_info = fp_lookup.get(
+            fp_uuid,
+            {
+                "title": "",
+                "pads": [],
+                "vias": [],
+                "outline_pts": [],
+                "body_pts_l48": [],
+                "body_polys_l48": [],
+                "body_pts_l50": [],
+                "silk_pts_l34": [],
+                "silk_segs_l34": [],
+            },
+        )
 
         cx = float(cbody.get("x") or 0.0)
         cy = float(cbody.get("y") or 0.0)
@@ -1559,6 +1678,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
 
         transformed_pads: list[PcbPad] = []
         extent_pts: list[tuple[float, float]] = []
+        pad_extent_pts: list[tuple[float, float]] = []
+        pad_local_pts: list[tuple[float, float]] = []
 
         active_fp_elem_ids = {rp["elem_id"] for rp in fp_info["pads"] if rp.get("elem_id")}
         has_active_elem_pad_nets = any((cid, eid) in pad_nets_by_elem for eid in active_fp_elem_ids)
@@ -1620,13 +1741,87 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 )
             )
             extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])
+            pad_extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])
+            pad_rot_local = rp["pad_angle"] % 180.0
+            lpw, lph = (rp["h"], rp["w"]) if 45.0 <= pad_rot_local <= 135.0 else (rp["w"], rp["h"])
+            pad_local_pts.extend(
+                [
+                    (rp["cx"] - lpw * 0.5, rp["cy"] - lph * 0.5),
+                    (rp["cx"] + lpw * 0.5, rp["cy"] + lph * 0.5),
+                ]
+            )
+
+        def _xform_local_pt(
+            ox_l: float,
+            oy_l: float,
+            _cx: float = cx,
+            _cy: float = cy,
+            _cos_a: float = cos_a,
+            _sin_a: float = sin_a,
+            _clayer: int = clayer,
+        ) -> tuple[float, float]:
+            lx_p = ox_l
+            ly_p = -oy_l if _clayer == 2 else oy_l
+            return (_cx + lx_p * _cos_a - ly_p * _sin_a, _cy + lx_p * _sin_a + ly_p * _cos_a)
 
         for ox, oy in fp_info["outline_pts"]:
-            lx = ox
-            ly = -oy if clayer == 2 else oy
-            wx = cx + lx * cos_a - ly * sin_a
-            wy = cy + lx * sin_a + ly * cos_a
-            extent_pts.append((wx, wy))
+            extent_pts.append(_xform_local_pt(ox, oy))
+
+        body_local_l48 = list(fp_info.get("body_pts_l48") or ())
+        body_local_l50 = list(fp_info.get("body_pts_l50") or ())
+        silk_local_l34 = list(fp_info.get("silk_pts_l34") or ())
+        if body_local_l48:
+            body_source = "L48"
+            body_local_pts = body_local_l48
+        elif body_local_l50:
+            body_source = "L50"
+            body_local_pts = body_local_l50
+        elif pad_local_pts:
+            body_source = "pad"
+            body_local_pts = pad_local_pts
+        else:
+            body_source = "default"
+            body_local_pts = [(-25.0, -25.0), (25.0, 25.0)]
+
+        body_world_pts = [_xform_local_pt(ox, oy) for ox, oy in body_local_pts]
+        body_bbox_val = points_bbox(body_world_pts)
+        body_bbox_local_val = points_bbox(body_local_pts)
+        if body_source == "L48":
+            body_polys_world = [
+                [_xform_local_pt(ox, oy) for ox, oy in ring]
+                for ring in fp_info.get("body_polys_l48", ())
+                if len(ring) >= 3
+            ]
+        elif body_local_l50:
+            body_polys_world = [
+                [
+                    (body_bbox_val[0], body_bbox_val[1]),
+                    (body_bbox_val[2], body_bbox_val[1]),
+                    (body_bbox_val[2], body_bbox_val[3]),
+                    (body_bbox_val[0], body_bbox_val[3]),
+                ]
+            ]
+        else:
+            body_polys_world = []
+
+        if silk_local_l34:
+            silk_source = "L3_L4"
+            silk_local_pts = silk_local_l34
+            silk_bbox_val = points_bbox([_xform_local_pt(ox, oy) for ox, oy in silk_local_pts])
+            silk_bbox_local_val = points_bbox(silk_local_pts)
+        else:
+            silk_source = "body" if body_source in {"L48", "L50"} else body_source
+            silk_bbox_val = body_bbox_val
+            silk_bbox_local_val = body_bbox_local_val
+
+        silk_segs_world: list[tuple[float, float, float, float]] = []
+        for s_ring in fp_info.get("silk_segs_l34", ()):
+            w_ring = [_xform_local_pt(ox, oy) for ox, oy in s_ring]
+            for (ax_s, ay_s), (bx_s, by_s) in zip(w_ring, w_ring[1:], strict=False):
+                silk_segs_world.append((ax_s, ay_s, bx_s, by_s))
+
+        pad_bbox_val = points_bbox(pad_extent_pts) if pad_extent_pts else body_bbox_val
+        pad_bbox_local_val = points_bbox(pad_local_pts) if pad_local_pts else body_bbox_local_val
 
         for rv in fp_info.get("vias", []):
             lx = rv["cx"]
@@ -1691,6 +1886,16 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             add_into_bom=add_bom,
             pads=transformed_pads,
             bbox=points_bbox(extent_pts),
+            pad_bbox=pad_bbox_val,
+            body_bbox=body_bbox_val,
+            silk_bbox=silk_bbox_val,
+            pad_bbox_local=pad_bbox_local_val,
+            body_bbox_local=body_bbox_local_val,
+            silk_bbox_local=silk_bbox_local_val,
+            body_source=body_source,
+            silk_source=silk_source,
+            body_polygons=body_polys_world,
+            silk_segments=silk_segs_world,
         )
 
     b_bbox = points_bbox(outline_pts)

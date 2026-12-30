@@ -39,7 +39,101 @@ const MECH_SHIELD_NET_RE = /^(?:|NC|DNC\d*|N\/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|F
 const MECH_PAD_NUM_RE = /^(?:SH\d*|MH\d*|MP\d*|MT\d*|M\d+|S[1-9]\d*|G[1-9]\d*|SHELL\d*|CASE\d*|TAB\d*|GND\d*|NPTH\d*|H\d+)$/i;
 const OVERHEAD_MECH_TITLE_RE = /(?:heatsink|heat[-_ ]?sink|散热|shield[-_ ]?can|shield[-_ ]?frame|屏蔽罩|bracket|mounting[-_ ]?frame|standoff|spacer)/i;
 const MAX_EDGE_OVERHANG_MIL = 200;
-const MAX_D014_OVERHANG_MIL = 180;
+const MAX_D014_OVERHANG_RATIO = 0.50;
+
+function readEdgeConnectorDecls(file, opts) {
+  if (opts && opts.edgeConnectors && typeof opts.edgeConnectors === 'object') {
+    return opts.edgeConnectors;
+  }
+  if (!file || typeof file !== 'string') return {};
+  const fileDir = path.dirname(path.resolve(file));
+  const projDir = path.resolve(fileDir, '..');
+  const candidates = [
+    path.join(fileDir, 'board-plan.json'),
+    path.join(projDir, 'board-plan.json'),
+    path.join(fileDir, 'design.json'),
+    path.join(projDir, 'design.json')
+  ];
+  for (const cand of candidates) {
+    try {
+      if (!fs.existsSync(cand)) continue;
+      const raw = JSON.parse(fs.readFileSync(cand, 'utf8'));
+      const decls = (raw && raw.edge_connectors) || (raw && raw.board && raw.board.edge_connectors) || (raw && raw.pcb && raw.pcb.edge_connectors);
+      if (decls && typeof decls === 'object') return decls;
+    } catch { /* ignore unreadable config */ }
+  }
+  return {};
+}
+
+function getStraightEdgeFlatSpans(outlinePts) {
+  if (!Array.isArray(outlinePts) || outlinePts.length < 3) return null;
+  const bb = G.bboxOfPoints(outlinePts);
+  if (!bb) return null;
+  const tol = 0.5;
+  const spans = { left: null, right: null, bottom: null, top: null };
+  const update = (key, lo, hi) => {
+    if (!spans[key] || (hi - lo) > (spans[key][1] - spans[key][0])) spans[key] = [lo, hi];
+  };
+  for (let i = 0; i < outlinePts.length; i += 1) {
+    const a = outlinePts[i];
+    const b = outlinePts[(i + 1) % outlinePts.length];
+    if (Math.abs(a.x - bb.x1) <= tol && Math.abs(b.x - bb.x1) <= tol) update('left', Math.min(a.y, b.y), Math.max(a.y, b.y));
+    if (Math.abs(a.x - bb.x2) <= tol && Math.abs(b.x - bb.x2) <= tol) update('right', Math.min(a.y, b.y), Math.max(a.y, b.y));
+    if (Math.abs(a.y - bb.y1) <= tol && Math.abs(b.y - bb.y1) <= tol) update('bottom', Math.min(a.x, b.x), Math.max(a.x, b.x));
+    if (Math.abs(a.y - bb.y2) <= tol && Math.abs(b.y - bb.y2) <= tol) update('top', Math.min(a.x, b.x), Math.max(a.x, b.x));
+  }
+  return { bbox: bb, spans };
+}
+
+function evaluateEdgeConnectorOverhang(rect, outlinePts, decl) {
+  const info = getStraightEdgeFlatSpans(outlinePts);
+  if (!info) return { allowed: false, reason: 'missing_outline', sides: [], maxOverhang: 0, ratio: 0 };
+  const { bbox: bb, spans } = info;
+  const eps = 0.5;
+  const overLeft = Math.max(0, bb.x1 - rect.x1);
+  const overRight = Math.max(0, rect.x2 - bb.x2);
+  const overBottom = Math.max(0, bb.y1 - rect.y1);
+  const overTop = Math.max(0, rect.y2 - bb.y2);
+  const activeSides = [];
+  if (overLeft > eps) activeSides.push(['left', overLeft, Math.max(1, rect.x2 - rect.x1)]);
+  if (overRight > eps) activeSides.push(['right', overRight, Math.max(1, rect.x2 - rect.x1)]);
+  if (overBottom > eps) activeSides.push(['bottom', overBottom, Math.max(1, rect.y2 - rect.y1)]);
+  if (overTop > eps) activeSides.push(['top', overTop, Math.max(1, rect.y2 - rect.y1)]);
+  if (activeSides.length > 1) {
+    return { allowed: false, reason: 'multi_side_overhang', sides: activeSides.map((s) => s[0]), maxOverhang: Math.max(...activeSides.map((s) => s[1])), ratio: 1 };
+  }
+  if (activeSides.length === 0) {
+    // Corner-arc protrusion without crossing the axis-aligned outer bbox!
+    return { allowed: false, reason: 'corner_arc_protrusion', sides: [], maxOverhang: 0, ratio: 0 };
+  }
+  const [side, overAmt, spanLen] = activeSides[0];
+  const ratio = overAmt / spanLen;
+  const flat = spans[side];
+  const perpLo = (side === 'left' || side === 'right') ? rect.y1 : rect.x1;
+  const perpHi = (side === 'left' || side === 'right') ? rect.y2 : rect.x2;
+  if (!flat || perpLo < flat[0] - eps || perpHi > flat[1] + eps) {
+    return { allowed: false, reason: 'corner_arc_protrusion', sides: [side], maxOverhang: overAmt, ratio };
+  }
+  if (decl && typeof decl === 'object') {
+    const declSide = String(decl.socket_side || decl.side || '').trim().toLowerCase();
+    const maxDecl = Number(decl.max_overhang_mil ?? decl.overhang_mil ?? NaN);
+    if (declSide && declSide !== side) {
+      return { allowed: false, reason: 'non_socket_side_overhang', sides: [side], maxOverhang: overAmt, ratio };
+    }
+    if (Number.isFinite(maxDecl) && overAmt > maxDecl + 0.5) {
+      return { allowed: false, reason: 'exceeds_declared_overhang', sides: [side], maxOverhang: overAmt, ratio };
+    }
+    if (ratio >= MAX_D014_OVERHANG_RATIO) {
+      return { allowed: false, reason: 'overhang_exceeds_half_body', sides: [side], maxOverhang: overAmt, ratio };
+    }
+    return { allowed: true, reason: 'declared_edge_connector', sides: [side], maxOverhang: overAmt, ratio };
+  }
+  // Undeclared connector: strictly single straight edge, zero corner-arc overlap, and < 50% suspended body.
+  if (ratio >= MAX_D014_OVERHANG_RATIO) {
+    return { allowed: false, reason: 'overhang_exceeds_half_body', sides: [side], maxOverhang: overAmt, ratio };
+  }
+  return { allowed: true, reason: 'single_straight_edge_overhang', sides: [side], maxOverhang: overAmt, ratio };
+}
 
 function netKey(n) {
   return String(n || '').trim().toUpperCase();
@@ -162,7 +256,8 @@ function pcbGeometry(file) {
   }
 
   const pads = [];
-  const footprints = [];   // body extents per placed footprint (courtyard proxy)
+  const footprints = [];   // body extents per placed footprint (L48 POLY+FILL -> L50 -> pad fallback)
+  const fpVias = [];       // built-in footprint thermal/shielding vias (counted by D004!)
   const slotHoles = [];    // board cutouts & footprint mechanical slots/holes (11.8 mil EasyEDA Pro rule)
 
   const detectCircleHole = (pts, rect) => {
@@ -242,7 +337,10 @@ function pcbGeometry(file) {
     const thtPadRects = [];
     const compPadRects = [];
     const compPadsLocal = [];
-    const bodyPolyRects = [];
+    const bodyL48Rects = [];
+    const bodyL50Rects = [];
+    const silkL34Rects = [];
+    const rawFpVias = [];
     for (const pr of fpDoc.records) {
       if (pr.type === 'PAD') {
         const pb = pr.body;
@@ -307,6 +405,24 @@ function pcbGeometry(file) {
         for (const sub of extractSubpaths(pr.body && pr.body.path)) {
           pushSlotHole(sub.map((pt) => xformPt(pt.x, pt.y)), 'footprint_hole', ref, `slot(${ref})`);
         }
+      } else if (pr.type === 'VIA' && pr.body) {
+        const vb = pr.body;
+        const vcx = Number(vb.centerX !== undefined ? vb.centerX : (vb.x || 0));
+        const vcy = Number(vb.centerY !== undefined ? vb.centerY : (vb.y || 0));
+        if (Number.isFinite(vcx) && Number.isFinite(vcy)) {
+          const vp = xformPt(vcx, vcy);
+          const vnetDirect = netByPad.get(`${r.id}|${pr.id}`) || netByPad.get(`${r.id}|${vb.elemId || ''}`) || '';
+          rawFpVias.push({
+            ref,
+            elemId: pr.id,
+            net: vnetDirect,
+            x: vp.x,
+            y: vp.y,
+            width: Number(vb.viaDiameter !== undefined ? vb.viaDiameter : (vb.width || 24)),
+            hole: Number(vb.holeDiameter !== undefined ? vb.holeDiameter : (vb.hole || 12)),
+            fromFootprint: true
+          });
+        }
       } else if ((pr.type === 'FILL' || pr.type === 'REGION' || pr.type === 'POLY') && pr.body) {
         const plid = Number(pr.body.layerId || 0);
         const ptype = String(pr.body.polyType || '').toUpperCase();
@@ -318,20 +434,44 @@ function pcbGeometry(file) {
           for (const sub of extractSubpaths(pr.body.path)) {
             pushSlotHole(sub.map((pt) => xformPt(pt.x, pt.y)), 'footprint_hole', ref, `slot(${ref})`);
           }
-        } else if (pr.type === 'POLY' && (plid === 48 || plid === 3 || plid === 4)) {
-          const pts = P.pathToPoints(Array.isArray(pr.body.path) && Array.isArray(pr.body.path[0]) ? pr.body.path[0] : pr.body.path);
-          if (pts.length >= 3) {
-            const wpts = pts.map((pt) => xformPt(pt.x, pt.y));
+        } else if (plid === 48 || plid === 50 || plid === 3 || plid === 4) {
+          const subs = extractSubpaths(pr.body.path);
+          if (!subs.length) {
+            const rawP = Array.isArray(pr.body.path) && Array.isArray(pr.body.path[0]) ? pr.body.path[0] : pr.body.path;
+            const ptsFlat = P.pathToPoints(rawP);
+            if (ptsFlat.length >= 2) subs.push(ptsFlat);
+          }
+          for (const sub of subs) {
+            if (!sub.length) continue;
+            const wpts = sub.map((pt) => xformPt(pt.x, pt.y));
             const bb = G.bboxOfPoints(wpts);
-            if (bb) bodyPolyRects.push(bb);
+            if (!bb) continue;
+            if (plid === 48) bodyL48Rects.push(bb);
+            else if (plid === 50) bodyL50Rects.push(bb);
+            else silkL34Rects.push(bb);
           }
         }
       }
     }
-    if (!bodyRect && compPadRects.length) {
-      bodyRect = G.bboxOfPoints(compPadRects.flatMap((r2) => [
+    // Bind built-in footprint vias (e.g. QFN EPAD 3x3 thermal vias) to the containing pad net when PAD_NET lacks an explicit via entry
+    for (const fv of rawFpVias) {
+      if (!fv.net) {
+        const hitPad = compPadsLocal.find((p) => G.rectContains(padRect(p), fv));
+        if (hitPad && hitPad.net) fv.net = hitPad.net;
+      }
+      fpVias.push(fv);
+    }
+    const unionRects = (arr) => (arr.length
+      ? G.bboxOfPoints(arr.flatMap((r2) => [
         { x: r2.x1, y: r2.y1 }, { x: r2.x2, y: r2.y1 }, { x: r2.x2, y: r2.y2 }, { x: r2.x1, y: r2.y2 }
-      ]));
+      ]))
+      : null);
+    const l48Rect = unionRects(bodyL48Rects);
+    const l50Rect = unionRects(bodyL50Rects);
+    const silkRect = unionRects(silkL34Rects);
+    const bodySource = partRec ? 'PART' : (l48Rect ? 'L48' : (l50Rect ? 'L50' : (compPadRects.length ? 'pad' : 'none')));
+    if (!bodyRect) {
+      bodyRect = l48Rect || l50Rect || unionRects(compPadRects);
     }
     if (bodyRect) {
       const aabbW = Math.max(0, bodyRect.x2 - bodyRect.x1);
@@ -345,13 +485,14 @@ function pcbGeometry(file) {
       if (isOverheadMech && compPadRects.length > 0) {
         // Heatsinks / overhead shields / mounting brackets only occupy PCB copper/placement space at their mounting pads/lugs
         solidRects = compPadRects;
+      } else if (bodyL48Rects.length > 0) {
+        solidRects = bodyL48Rects;
       } else if (!partRec && compPadRects.length >= 2 && (aabbW >= 300 || aabbH >= 300) && aabbArea > padAreaSum * 4) {
-        // Non-solid / sparse multi-ear structural footprint: use explicit body polys + mounting pads instead of giant empty diagonal AABB
-        solidRects = bodyPolyRects.length ? [...bodyPolyRects, ...compPadRects] : compPadRects;
+        solidRects = bodyL50Rects.length ? [...bodyL50Rects, ...compPadRects] : compPadRects;
       } else {
         solidRects = [bodyRect];
       }
-      footprints.push({ ref, rect: bodyRect, solidRects, layer: b.layerId || 1, hasTht, thtPadRects, fpTitle, isOverheadMech });
+      footprints.push({ ref, rect: bodyRect, silkRect: silkRect || bodyRect, bodySource, solidRects, padRects: compPadRects, layer: b.layerId || 1, hasTht, thtPadRects, fpTitle, isOverheadMech });
     }
   }
 
@@ -446,7 +587,7 @@ function pcbGeometry(file) {
       if (pts.length >= 3) outlinePts = pts;
     }
   }
-  return { pads, footprints, tracks, vias, pours, regions, strings, slotHoles, outline, outlinePts, is4Layer: copperLayers.size >= 4, is6PlusLayer: copperLayers.size >= 6 };
+  return { pads, footprints, tracks, vias, fpVias, pours, regions, strings, slotHoles, outline, outlinePts, is4Layer: copperLayers.size >= 4, is6PlusLayer: copperLayers.size >= 6 };
 }
 
 function segRect(t) {
@@ -670,6 +811,7 @@ function runDrc(file, opts) {
   };
   // Identify commercial flush / edge-straddling connectors (J*/CN*/SW*/CON*/P*) whose
   // mechanical mounting / shield / GND shell lugs are legally permitted near/on the edge.
+  const edgeConnectorDecls = readEdgeConnectorDecls(file, opts);
   const edgeConnectorInfo = new Map();
   if (edgeOverhangMode !== 'disabled') {
     const padsByRef = new Map();
@@ -678,7 +820,8 @@ function runDrc(file, opts) {
       padsByRef.get(p.ref).push(p);
     }
     for (const fp of geo.footprints) {
-      if (!fp.ref || NON_OVERHANG_REF_RE.test(fp.ref) || !EDGE_CONN_REF_RE.test(fp.ref)) continue;
+      const decl = edgeConnectorDecls[fp.ref];
+      if (!fp.ref || (!decl && (NON_OVERHANG_REF_RE.test(fp.ref) || !EDGE_CONN_REF_RE.test(fp.ref)))) continue;
       const corners = rectCorners(fp.rect);
       const center = { x: (fp.rect.x1 + fp.rect.x2) / 2, y: (fp.rect.y1 + fp.rect.y2) / 2 };
       const insideCount = corners.filter(ptInBoard).length;
@@ -701,15 +844,21 @@ function runDrc(file, opts) {
         : (refPads.length === 0 || padsInside * 2 >= refPads.length);
       const centerOrAnchoredOnBoard = ptInBoard(center)
         || (insideCount >= 2 && refPads.length > 0 && padsInside * 2 >= refPads.length);
+      const overhangEval = (straddles && outlineEdges.length)
+        ? evaluateEdgeConnectorOverhang(fp.rect, geo.outlinePts, decl)
+        : { allowed: false, reason: 'not_straddling', sides: [], maxOverhang, ratio: 0 };
       const d014ExemptEligible = straddles
-        && maxOverhang <= MAX_D014_OVERHANG_MIL + 0.5
         && centerOrAnchoredOnBoard
-        && electricalPadsOnBoard;
+        && electricalPadsOnBoard
+        && overhangEval.allowed;
       edgeConnectorInfo.set(fp.ref, {
         straddles,
         isFlush,
         hasInnerSignalPad,
-        maxOverhang,
+        maxOverhang: overhangEval.maxOverhang || maxOverhang,
+        overhangReason: overhangEval.reason,
+        overhangSides: overhangEval.sides,
+        overhangRatio: overhangEval.ratio,
         d014ExemptEligible
       });
     }
@@ -786,12 +935,43 @@ function runDrc(file, opts) {
         if (!hitI && !hitJ) continue;
         hitPair = hitI ? [hitI, fps[j].rect] : [fps[i].rect, hitJ];
       } else {
-        if (!G.rectsOverlap(fps[i].rect, fps[j].rect)) continue;
-        for (const ri of rectsI) {
-          for (const rj of rectsJ) {
-            if (G.rectsOverlap(ri, rj)) { hitPair = [ri, rj]; break; }
+        if (G.rectsOverlap(fps[i].rect, fps[j].rect)) {
+          for (const ri of rectsI) {
+            for (const rj of rectsJ) {
+              if (G.rectsOverlap(ri, rj)) { hitPair = [ri, rj]; break; }
+            }
+            if (hitPair) break;
           }
-          if (hitPair) break;
+        }
+        if (!hitPair && !fps[i].isOverheadMech && !fps[j].isOverheadMech) {
+          const padsI = fps[i].bodySource === 'L48' ? (fps[j].padRects || []) : [];
+          const padsJ = fps[j].bodySource === 'L48' ? (fps[i].padRects || []) : [];
+          let bodyPadMsg = null;
+          if (padsI.length) {
+            for (const ri of rectsI) {
+              for (const pj of padsI) {
+                if (G.rectsOverlap(ri, pj)) { hitPair = [ri, pj]; bodyPadMsg = `${fps[i].ref} body covers ${fps[j].ref} pad`; break; }
+              }
+              if (hitPair) break;
+            }
+          }
+          if (!hitPair && padsJ.length) {
+            for (const rj of rectsJ) {
+              for (const pi of padsJ) {
+                if (G.rectsOverlap(rj, pi)) { hitPair = [rj, pi]; bodyPadMsg = `${fps[j].ref} body covers ${fps[i].ref} pad`; break; }
+              }
+              if (hitPair) break;
+            }
+          }
+          if (hitPair && bodyPadMsg) {
+            add('D013', `footprints ${fps[i].ref} and ${fps[j].ref} overlap (${bodyPadMsg})`, {
+              refs: [fps[i].ref, fps[j].ref],
+              at: [Math.round((Math.max(hitPair[0].x1, hitPair[1].x1) + Math.min(hitPair[0].x2, hitPair[1].x2)) / 2),
+                Math.round((Math.max(hitPair[0].y1, hitPair[1].y1) + Math.min(hitPair[0].y2, hitPair[1].y2)) / 2)],
+              fix: `move one of them in pcb.place — footprint body must not cover another part's pad`
+            });
+            continue;
+          }
         }
         if (!hitPair) continue;
       }
@@ -804,12 +984,10 @@ function runDrc(file, opts) {
     }
   }
 
-  // D014 — footprint body outside the board outline (a connector hanging off
-  // the board edge passed every copper rule until now). Judged against the
-  // real outline polygon when readable. Synced with D003 edgeOverhangMode:
-  // commercial overhanging edge connectors (<= 180 mil / 4.6 mm with mounting
-  // center & electrical pins on-board) downgrade to exempt info (0 penalty),
-  // while non-connectors, wildly off-board parts, or --strict-edge remain Error.
+  // D014 — footprint body outside the rounded board outline polygon.
+  // No blind 180 mil auto-exemption: ordinary parts must stay 100% inside the
+  // rounded polygon; edge connectors may only overhang a single flat straight edge
+  // (never rounded corner arcs, never non-socket edges, never >= 50% suspended).
   if (geo.outlinePts && geo.outlinePts.length >= 3) {
     for (const fp of fps) {
       if (rectCorners(fp.rect).every((p) => pointInPoly(p, geo.outlinePts))) continue;
@@ -820,22 +998,26 @@ function runDrc(file, opts) {
           code: 'D014',
           level: 'info',
           exempt: true,
-          reason: 'edge_connector_overhang',
+          reason: connInfo.overhangReason || 'edge_connector_overhang',
           ref: fp.ref,
+          side: connInfo.overhangSides[0] || null,
           overhangMil: G.round(connInfo.maxOverhang),
+          overhangRatio: G.round(connInfo.overhangRatio),
           at: atPt,
-          msg: `footprint ${fp.ref} overhangs board outline by ${connInfo.maxOverhang.toFixed(1)} mil (commercial edge-mounted connector — exempt)`
+          msg: `footprint ${fp.ref} overhangs straight ${connInfo.overhangSides[0] || 'edge'} by ${connInfo.maxOverhang.toFixed(1)} mil (${(connInfo.overhangRatio * 100).toFixed(0)}% of body — exempt)`
         });
         continue;
       }
-      add('D014', `footprint ${fp.ref} extends past the board outline`, {
-        ref: fp.ref, at: atPt,
-        fix: `move ${fp.ref} inside board.width/height with pcb.place, or enlarge the board in design.json`
+      const why = connInfo && connInfo.overhangReason ? ` (${connInfo.overhangReason})` : '';
+      add('D014', `footprint ${fp.ref} extends past the board outline${why}`, {
+        ref: fp.ref, at: atPt, reason: (connInfo && connInfo.overhangReason) || 'off_board',
+        fix: `move ${fp.ref} inside the rounded board outline (or align only its declared flat socket side clear of corner arcs)`
       });
     }
   }
 
-  // D004 — net connectivity through copper (case-insensitive net matching aligned with EasyEDA Pro V4).
+  // D004 — net connectivity through copper (includes built-in footprint vias such as QFN EPAD 3x3 thermal arrays!).
+  const allD004Vias = [...geo.vias, ...(geo.fpVias || [])];
   const NC_RE = /^(NC|DNC\d*|N\/C)$/i;
   const pourCovered = new Map();       // netKey -> Set("ref|num") pads inside a pour
   const pourCoveredVias = new Map();   // netKey -> Set(viaIndex) through-vias inside a pour
@@ -850,8 +1032,8 @@ function runDrc(file, opts) {
       if (!pourCovered.has(pKey)) pourCovered.set(pKey, new Set());
       pourCovered.get(pKey).add(`${p.ref}|${p.num}`);
     }
-    for (let vi = 0; vi < geo.vias.length; vi += 1) {
-      const v = geo.vias[vi];
+    for (let vi = 0; vi < allD004Vias.length; vi += 1) {
+      const v = allD004Vias[vi];
       const vKey = netKey(v.net);
       if (!vKey || vKey !== rgKey) continue;
       if (!pointInPoly({ x: v.x, y: v.y }, rg.pts)) continue;
@@ -869,8 +1051,8 @@ function runDrc(file, opts) {
     const coveredViaIndicesByNet = new Map();
     for (const p of geo.pads) if (p.net && !NC_RE.test(p.net)) group(p.net).pads.push(p);
     for (const t of geo.tracks) if (t.net && !NC_RE.test(t.net)) group(t.net).tracks.push(t);
-    for (let vi = 0; vi < geo.vias.length; vi += 1) {
-      const v = geo.vias[vi];
+    for (let vi = 0; vi < allD004Vias.length; vi += 1) {
+      const v = allD004Vias[vi];
       if (!v.net || NC_RE.test(v.net)) continue;
       const g = group(v.net);
       const localIdx = g.vias.length;
@@ -909,7 +1091,7 @@ function runDrc(file, opts) {
       const layerOk = (a, b) => a === b || a === 12 || b === 12;
       const ends = (t) => [{ x: t.x1, y: t.y1 }, { x: t.x2, y: t.y2 }];
       const isTrack = (item) => item.x1 !== undefined;
-      const isPad = (item) => item.ref !== undefined;
+      const isPad = (item) => item.ref !== undefined && !item.fromFootprint;
       function connected(a, b) {
         if (!layerOk(a.layer || 12, b.layer || 12)) return false;
         if (isTrack(a) && isTrack(b)) return G.segsIntersect(a, b, true);

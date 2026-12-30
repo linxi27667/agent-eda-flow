@@ -465,18 +465,31 @@ def render_bundle_inspect_png(
         rad = max(0.6, min(3.5, 0.5 * tr.width * scale))
         canvas.draw_line(tx(tr.x1), ty(tr.y1), tx(tr.x2), ty(tr.y2), (51, 65, 85), radius=rad, alpha=0.85)
 
+    from .pcb_metrics import component_body_bbox, component_silk_bbox
+
     for comp in pcb.components.values():
-        cx1, cy1, cx2, cy2 = comp.bbox
-        if cx2 < bx1 or cx1 > bx2 or cy2 < by1 or cy1 > by2:
+        bd = component_body_bbox(comp)
+        sk = component_silk_bbox(comp)
+        ux1, uy1, ux2, uy2 = min(bd[0], sk[0]), min(bd[1], sk[1]), max(bd[2], sk[2]), max(bd[3], sk[3])
+        if ux2 < bx1 or ux1 > bx2 or uy2 < by1 or uy1 > by2:
             continue
+        b_col = (120, 88, 32) if comp.layer_id == 1 else (36, 98, 130)
+        canvas.fill_rect(
+            int(round(tx(bd[0]))),
+            int(round(ty(bd[3]))),
+            int(round(tx(bd[2]))),
+            int(round(ty(bd[1]))),
+            b_col,
+            alpha=0.22,
+        )
         canvas.stroke_rect(
-            int(round(tx(cx1))),
-            int(round(ty(cy2))),
-            int(round(tx(cx2))),
-            int(round(ty(cy1))),
-            (45, 62, 78),
+            int(round(tx(sk[0]))),
+            int(round(ty(sk[3]))),
+            int(round(tx(sk[2]))),
+            int(round(ty(sk[1]))),
+            (180, 195, 210),
             width=1,
-            alpha=0.6,
+            alpha=0.62,
         )
         for p in comp.pads:
             if p.x < bx1 - 30 or p.x > bx2 + 30 or p.y < by1 - 30 or p.y > by2 + 30:

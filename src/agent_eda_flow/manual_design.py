@@ -25,6 +25,8 @@ from .eprj3_parser import (
     polygon_signed_area,
 )
 from .pcb_writer import (
+    DEFAULT_INTERFACE_NET_PALETTE,
+    NATIVE_NET_ATTR_FIELDS,
     CutoutSlotSpec,
     PcbPatch,
     PlacementUpdate,
@@ -32,12 +34,16 @@ from .pcb_writer import (
     RegionSpec,
     TrackSpec,
     ViaSpec,
+    _infer_palette_color,
+    _merge_net_attr_body,
+    _normalize_native_net_attr_dict,
     _polygon_to_v4_path,
     _pour_polygon_to_v4_path,
     _sanitize_pour_polygon,
     apply_authored_fab_rules_to_record,
     build_default_inner_layer_body,
     build_named_diff_rule_body,
+    build_native_net_attributes_from_manifest,
     named_diff_rule_key,
     write_pcb_patch,
 )
@@ -482,6 +488,9 @@ def _authored_patch(pcb, doc, data):
             "tracks",
             "vias",
             "colors",
+            "net_attrs",
+            "auto_color_interfaces",
+            "preserve_manual_net_attrs",
             "remove_track_ids",
             "remove_via_ids",
             "pours",
@@ -836,6 +845,23 @@ def _authored_patch(pcb, doc, data):
             )
         patch.vias.append(ViaSpec(via["net"], *_point(via["pos_mil"]), od, drill))
 
+    preserve_manual_net_attrs = (
+        _bool(data["preserve_manual_net_attrs"], "preserve_manual_net_attrs")
+        if "preserve_manual_net_attrs" in data
+        else True
+    )
+    patch.preserve_manual_net_attrs = preserve_manual_net_attrs
+
+    existing_net_bodies: dict[str, dict] = {}
+    for rid_n, (_, kind_n, body_n) in doc.records.items():
+        if kind_n == "NET" and isinstance(body_n, dict):
+            try:
+                parsed_n = json.loads(rid_n)
+                if isinstance(parsed_n, list) and len(parsed_n) >= 2 and parsed_n[1]:
+                    existing_net_bodies[str(parsed_n[1])] = dict(body_n)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
     colors_raw = data.get("colors", {})
     if not isinstance(colors_raw, dict):
         raise ValueError("colors must be an object mapping net -> #RRGGBB")
@@ -843,6 +869,83 @@ def _authored_patch(pcb, doc, data):
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             raise ValueError(f"Invalid #RRGGBB color {color!r}")
         patch.net_attributes[net] = {"specialColor": color.lower()}
+
+    auto_col_raw = data.get("auto_color_interfaces")
+    if auto_col_raw is not None and auto_col_raw is not False:
+        if auto_col_raw is True:
+            for net_n in sorted(nets):
+                inferred = _infer_palette_color(net_name=net_n)
+                if not inferred:
+                    continue
+                if net_n in patch.net_attributes and patch.net_attributes[net_n].get("specialColor"):
+                    continue
+                ex_body = existing_net_bodies.get(net_n)
+                if preserve_manual_net_attrs and ex_body and str(ex_body.get("specialColor") or "").strip():
+                    continue
+                merged_auto = _merge_net_attr_body(
+                    ex_body,
+                    {"specialColor": inferred},
+                    preserve_manual=preserve_manual_net_attrs,
+                )
+                patch.net_attributes[net_n] = merged_auto
+        elif isinstance(auto_col_raw, (list, dict)):
+            built_attrs = build_native_net_attributes_from_manifest(
+                auto_col_raw,
+                existing_net_bodies if preserve_manual_net_attrs else None,
+                preserve_manual=preserve_manual_net_attrs,
+            )
+            for net_n, bdict in built_attrs.items():
+                if net_n not in nets:
+                    continue
+                merged_n = _merge_net_attr_body(
+                    patch.net_attributes.get(net_n) or existing_net_bodies.get(net_n),
+                    bdict,
+                    preserve_manual=preserve_manual_net_attrs,
+                )
+                patch.net_attributes[net_n] = merged_n
+        else:
+            raise ValueError(
+                "auto_color_interfaces must be a boolean, interface manifest dict, or list of interface entries"
+            )
+
+    net_attrs_raw = data.get("net_attrs", {})
+    if not isinstance(net_attrs_raw, dict):
+        raise ValueError("net_attrs must be an object mapping net -> EasyEDA NET attributes")
+    _allowed_net_attr_keys = {
+        *NATIVE_NET_ATTR_FIELDS,
+        "special_color",
+        "color",
+        "net_type",
+        "differential_name",
+        "diff_pair",
+        "is_positive_net",
+        "is_positive",
+        "equal_length_group_name",
+        "equal_length_group",
+        "ret_line",
+    }
+    for net_n, raw_attr in net_attrs_raw.items():
+        if not isinstance(raw_attr, dict) or not raw_attr:
+            raise ValueError(f"net_attrs[{net_n!r}] must be a non-empty object")
+        bad_keys = sorted(set(raw_attr) - _allowed_net_attr_keys)
+        if bad_keys:
+            raise ValueError(
+                f"Unknown net_attrs[{net_n!r}] field(s): {bad_keys}; allowed: {sorted(NATIVE_NET_ATTR_FIELDS)}"
+            )
+        norm_attr = _normalize_native_net_attr_dict(raw_attr)
+        # Keep explicit colors override behavior predictable when `colors` and `net_attrs` both touch a net
+        prior_body = existing_net_bodies.get(net_n)
+        if net_n in patch.net_attributes:
+            combined_base = dict(prior_body or {})
+            combined_base.update(patch.net_attributes[net_n])
+            prior_body = combined_base
+        patch.net_attributes[net_n] = _merge_net_attr_body(
+            prior_body,
+            norm_attr,
+            preserve_manual=preserve_manual_net_attrs,
+        )
+    # Expose palette size check sanity for callers
+    assert DEFAULT_INTERFACE_NET_PALETTE
 
     pours_raw = data.get("pours", [])
     if not isinstance(pours_raw, list):
@@ -1109,6 +1212,8 @@ def _verify_board(original, pcb, patch, stage):
             nab["origin"] = move.silk_origin or "CENTER_MIDDLE"
             if move.silk_mirror is not None:
                 nab["mirror"] = bool(move.silk_mirror)
+            else:
+                nab["mirror"] = int(move.layer_id) == 2
             if move.silk_visible is not None:
                 nab["valueVisible"] = bool(move.silk_visible)
                 if "showValue" in nab:
@@ -1132,6 +1237,27 @@ def _verify_board(original, pcb, patch, stage):
                     "font_size": nab.get("fontSize"),
                 }
             )
+        if (not move.update_silk) and int(move.layer_id) != int(pcb.components[ref].layer_id):
+            akey = des_attr_by_comp.get(cid)
+            if akey and akey in expected:
+                nab = dict(expected[akey][1])
+                nab["layerId"] = 4 if int(move.layer_id) == 2 else 3
+                nab["mirror"] = int(move.layer_id) == 2
+                expected[akey] = ("ATTR", nab)
+                updated_silkscreens.append(
+                    {
+                        "ref": ref,
+                        "id": akey,
+                        "x_mil": nab.get("x"),
+                        "y_mil": nab.get("y"),
+                        "angle": nab.get("angle"),
+                        "layer_id": nab["layerId"],
+                        "origin": nab.get("origin"),
+                        "mirror": nab["mirror"],
+                        "visible": nab.get("valueVisible"),
+                        "font_size": nab.get("fontSize"),
+                    }
+                )
 
     for rid in (
         patch.remove_track_ids
@@ -1190,7 +1316,14 @@ def _verify_board(original, pcb, patch, stage):
             name = json.loads(rid)[1]
             if name in patch.net_attributes:
                 missing.remove(name)
-                expected[rid] = (kind, {**body, **patch.net_attributes[name]})
+                expected[rid] = (
+                    kind,
+                    _merge_net_attr_body(
+                        body,
+                        patch.net_attributes[name],
+                        preserve_manual=patch.preserve_manual_net_attrs,
+                    ),
+                )
     if missing:
         raise ValueError(f"No native NET record for {sorted(missing)}")
 
@@ -1517,6 +1650,7 @@ def _verify_board(original, pcb, patch, stage):
         ),
         "placements": list(patch.placements),
         "colors": list(patch.net_attributes),
+        "net_attrs_updated": {k: dict(v) for k, v in patch.net_attributes.items()},
         "unchanged_pad_count": pad_map(after).total(),
         "pcb_uuid": after.uuid,
         "active_copper_layers": active_cu_after,

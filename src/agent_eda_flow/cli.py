@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, timing/diff-pair coupling, aesthetics craftsmanship score, nets, components, poured islands, region query)")
     p_ins.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
-    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region", "health", "dfm"], default="summary", help="Inspection view (default: summary)")
     p_ins.add_argument("--svg", default=None, help="Optional SVG output path for --view congestion")
     p_ins.add_argument("--net", default=None, help="Substring filter for --view nets")
     p_ins.add_argument("--side", choices=["top", "bottom"], default=None, help="Side filter for --view components")
@@ -537,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cver.add_argument("--export-fab", default=None, help="Optional output directory for native client-exported Gerber/BOM/CPL manufacturing bundle")
     p_cver.add_argument("--netlist-out", default=None, help="Optional output path for client-extracted netlist JSON")
     p_cver.add_argument("--screenshot-dir", default=None, help="Optional output directory for client-rendered PNG screenshots")
+    p_cver.add_argument("--capture-3d", action="store_true", help="Also attempt real EasyEDA Pro V4.1.128 3D top/bottom/iso preview capture (honestly marks 3D_UNVERIFIED when unavailable/locked)")
     p_cver.add_argument("--doc", choices=["sch", "pcb", "both"], default="both")
     p_cver.add_argument("--json", action="store_true")
 
@@ -1282,6 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
             export_fab_dir=Path(args.export_fab) if args.export_fab else None,
             screenshot_dir=Path(args.screenshot_dir) if args.screenshot_dir else None,
             screenshot_doc=args.doc,
+            capture_3d=bool(args.capture_3d),
         )
         print(json.dumps(cv_res, ensure_ascii=False, indent=2))
         return 0 if cv_res.get("ok") else 1

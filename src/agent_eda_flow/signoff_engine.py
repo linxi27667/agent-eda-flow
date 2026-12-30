@@ -259,14 +259,28 @@ def audit_silkscreen_quality(
         boxes.append((des, tb, s.layer_id, float(s.angle), bool(s.mirror)))
 
     non_exempt_bodies: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
+    from .pcb_metrics import component_body_bbox, component_silk_bbox
+
     for odes, ocomp in comp_map.items():
         if ocomp.layer_id in {1, 2} and not is_exempt_structural_component(ocomp):
-            non_exempt_bodies[ocomp.layer_id].append((odes, component_pad_bbox(ocomp)))
+            pb_o = component_pad_bbox(ocomp)
+            bb_o = component_body_bbox(ocomp)
+            sb_o = component_silk_bbox(ocomp)
+            # Union of neighbor body + pad + silk envelopes for strict S4_SILK_OVER_BODY protection
+            ub_o = (
+                min(pb_o[0], bb_o[0], sb_o[0]),
+                min(pb_o[1], bb_o[1], sb_o[1]),
+                max(pb_o[2], bb_o[2], sb_o[2]),
+                max(pb_o[3], bb_o[3], sb_o[3]),
+            )
+            non_exempt_bodies[ocomp.layer_id].append((odes, ub_o))
 
     over_pad: list[dict[str, Any]] = []
     over_via: list[dict[str, Any]] = []
     off_board: list[dict[str, Any]] = []
     flipped: list[dict[str, Any]] = []
+    bottom_not_mirrored: list[dict[str, Any]] = []
+    side_mismatch: list[dict[str, Any]] = []
     overlaps: list[dict[str, Any]] = []
     over_body: list[dict[str, Any]] = []
     too_far: list[dict[str, Any]] = []
@@ -286,6 +300,21 @@ def audit_silkscreen_quality(
 
         norm_ang = round(ang) % 360
         expected_mirror = slid == 4
+        comp_side = int(comp_map[des].layer_id)
+        expected_slid = 4 if comp_side == 2 else 3
+        if slid != expected_slid:
+            side_mismatch.append(
+                {
+                    "designator": des,
+                    "component_layer_id": comp_side,
+                    "silk_layer_id": slid,
+                    "expected_silk_layer_id": expected_slid,
+                    "x": round(cx, 1),
+                    "y": round(cy, 1),
+                }
+            )
+        if slid == 4 and not mirror:
+            bottom_not_mirrored.append({"designator": des, "layer_id": slid, "mirror": mirror, "x": round(cx, 1), "y": round(cy, 1)})
         if norm_ang not in (0, 90) or (mirror != expected_mirror):
             flipped.append({"designator": des, "angle": norm_ang, "mirror": mirror, "x": round(cx, 1), "y": round(cy, 1)})
 
@@ -355,11 +384,23 @@ def audit_silkscreen_quality(
                 )
                 break
 
+    # Also catch non-designator visible Bottom Silkscreen (layerId=4) text left unmirrored
+    seen_bm = {(r["designator"], round(r["x"], 1), round(r["y"], 1)) for r in bottom_not_mirrored}
+    for s_all in pcb.silk_texts:
+        txt_all = s_all.text.strip()
+        if s_all.layer_id == 4 and txt_all and not s_all.mirror:
+            key_bm = (txt_all, round(s_all.x, 1), round(s_all.y, 1))
+            if key_bm not in seen_bm:
+                seen_bm.add(key_bm)
+                bottom_not_mirrored.append({"designator": txt_all, "layer_id": 4, "mirror": False, "x": round(s_all.x, 1), "y": round(s_all.y, 1)})
+
     total_issues = (
         len(over_pad)
         + len(over_via)
         + len(off_board)
         + len(flipped)
+        + len(bottom_not_mirrored)
+        + len(side_mismatch)
         + len(overlaps)
         + len(over_body)
         + len(too_far)
@@ -372,6 +413,8 @@ def audit_silkscreen_quality(
         "silk_over_via": over_via,
         "silk_off_board": off_board,
         "silk_flipped": flipped,
+        "silk_bottom_not_mirrored": bottom_not_mirrored,
+        "silk_side_mismatch": side_mismatch,
         "silk_overlap": overlaps,
         "silk_text_overlap": overlaps,
         "silk_over_body": over_body,
@@ -933,6 +976,31 @@ def run_production_signoff(
             f"Designators {item['pair'][0]} and {item['pair'][1]} collide on the same silkscreen layer.",
             "Relocate colliding designators cleanly (e.g. via `pcb-ruler place_array` or explicit `draw-pcb` silk coordinates).",
             code="SILK_OVER_SILK",
+        )
+    for item in silk_rep.get("silk_bottom_not_mirrored", [])[:8]:
+        add(
+            "S4_BOTTOM_SILK_NOT_MIRRORED",
+            "error",
+            item["designator"],
+            item["x"],
+            item["y"],
+            f"Bottom silkscreen '{item['designator']}' (layerId=4) has mirror=false and will print mirrored backwards.",
+            "Set mirror=true on all Bottom Silkscreen (layerId=4) designators and strings (auto-fixed on flip in Wave 7.5).",
+            code="BOTTOM_SILK_NOT_MIRRORED",
+        )
+    for item in silk_rep.get("silk_side_mismatch", [])[:8]:
+        add(
+            "S4_SILK_SIDE_MISMATCH",
+            "error",
+            item["designator"],
+            item["x"],
+            item["y"],
+            (
+                f"Designator '{item['designator']}' silkscreen is on layer {item['silk_layer_id']} "
+                f"but component sits on layer {item['component_layer_id']} (expected silk layer {item['expected_silk_layer_id']})."
+            ),
+            "Move the Designator silkscreen to match the component side (Top L1 -> L3 unmirrored, Bottom L2 -> L4 mirrored).",
+            code="SILK_SIDE_MISMATCH",
         )
     for item in silk_rep.get("silk_over_body", [])[:5]:
         add(
@@ -2133,10 +2201,16 @@ def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) ->
         svg.append(f'<circle cx="{px0 + 16}" cy="{py0 + 15}" r="5" fill="{accent}"/>')
         svg.append(f'<text x="{px0 + 28}" y="{py0 + 20}" fill="#E2E8F0" font-family="Segoe UI, sans-serif" font-size="13" font-weight="bold">{html.escape(title)}</text>')
 
-        # Board outline
-        svg.append(
-            f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#10231C" stroke="#34D399" stroke-width="1.4"/>'
-        )
+        # Board outline (true rounded polygon when available)
+        if len(pcb.board_outline) >= 3:
+            ol_pts = " ".join(f"{tx(px):.1f},{ty(py):.1f}" for px, py in pcb.board_outline)
+            svg.append(
+                f'<polygon points="{ol_pts}" fill="#10231C" stroke="#34D399" stroke-width="1.4"/>'
+            )
+        else:
+            svg.append(
+                f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#10231C" stroke="#34D399" stroke-width="1.4"/>'
+            )
         # Pours on this layer
         for pr in pcb.pours:
             if pr.layer_id == lid:

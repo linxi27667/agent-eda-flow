@@ -2987,10 +2987,29 @@ def audit_pcb_geometry(
     for p20_item, p20_x, p20_y, p20_msg, p20_fix in p20_rep["findings"]:
         add_finding("P20_ROUTING_CRAFTSMANSHIP", "warning", p20_item, p20_x, p20_y, p20_msg, p20_fix)
 
-    # --- Gate P21: IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.3) ---
+    # --- Gate P21: IPC-7351 3-Layer Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.5) ---
     p21_rep = audit_placement_dfm_p21(pcb)
     for p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix in p21_rep["findings"]:
         add_finding("P21_PLACEMENT_DFM_CRAFTSMANSHIP", p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix)
+
+    # --- Gate P22: Rounded Board-Outline Overhang & Edge-Connector Hard Gate (Wave 7.5) ---
+    p22_rep = audit_board_edge_overhang(pcb, board_plan=board_plan)
+    for p22_sev, p22_item, p22_x, p22_y, p22_msg, p22_fix in p22_rep["findings"]:
+        add_finding("P22_BOARD_EDGE_AND_OVERHANG", p22_sev, p22_item, p22_x, p22_y, p22_msg, p22_fix)
+
+    # --- Gate P23: Via-over-Foreign-Body / Via-to-Foreign-Pad DFM Gate (Wave 7.5) ---
+    p23_rep = audit_via_body_and_pad_dfm(pcb, bga_vippo=bga_vippo)
+    for p23_sev, p23_item, p23_x, p23_y, p23_msg, p23_fix in p23_rep["findings"]:
+        add_finding("P23_VIA_BODY_AND_PAD_DFM", p23_sev, p23_item, p23_x, p23_y, p23_msg, p23_fix)
+
+    # --- Gates P24/P25 & System Advisories (Buck loop, Power-tier widths, RF antenna, Mounting holes — Wave 7.5) ---
+    p24_rep = audit_power_and_system_advisories(pcb, board_plan=board_plan)
+    for p24_gate, p24_sev, p24_item, p24_x, p24_y, p24_msg, p24_fix in p24_rep["findings"]:
+        add_finding(p24_gate, p24_sev, p24_item, p24_x, p24_y, p24_msg, p24_fix)
+
+    from .pcb_metrics import compute_layout_health_profile
+
+    layout_health_profile = compute_layout_health_profile(pcb)
 
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
@@ -3112,6 +3131,10 @@ def audit_pcb_geometry(
             },
             "routing_craftsmanship_p20": p20_rep["summary"],
             "placement_dfm_p21": p21_rep["summary"],
+            "board_edge_overhang_p22": p22_rep["summary"],
+            "via_body_pad_dfm_p23": p23_rep["summary"],
+            "power_and_advisories": p24_rep["summary"],
+            "layout_health_profile": layout_health_profile,
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
             "warning_count": len(warnings),
@@ -3517,25 +3540,29 @@ def audit_placement_dfm_p21(
     min_mounting_hole_diam_mil: float = 75.0,
     passive_channel_min_mil: float = 24.0,
     silk_overlap_gap_mil: float = 2.0,
+    silk_courtyard_warn_mil: float = 2.0,
+    silk_courtyard_error_mil: float = 10.0,
 ) -> dict[str, Any]:
-    """Gate P21: Deterministic IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.3).
+    """Gate P21: Deterministic 3-Layer IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.5).
 
-    Pure read-only spatial checks (zero auto-placement):
-      1. `courtyard_body_clearance`: same-side distinct non-exempt component pad/body envelope clearance
-         (`< 8.0 mil` error, `8.0–12.0 mil` warning; exempts hollow heatsinks/frames like `U1` & mechanical markers).
-      2. `mounting_hole_keepout`: M2/M2.5/M3/M4+ mounting holes & SMT standoffs (`>= 75 mil` hole or `H*/MH*/M*`)
-         require `>= 50.0 mil` (1.27 mm) screw-head/standoff clearance outside the outer ring on BOTH board faces.
-      3. `silk_collision`: estimates mirror/angle/origin-aware visible designator text bboxes to flag both
-         same-layer `silk_text_overlap` (`silk_over_silk`) and `silk_text_over_other_body` (`silk_over_body`).
-      4. `passive_via_channel_pitch`: flags 2D-padlocked SMD passive clusters lacking a `>= 24.0 mil` via street
-         (cannot drop a `14/8 mil` via + dual solder-mask dams).
+    Pure read-only spatial checks using separated `pad_bbox`, `body_bbox` (L48 POLY+FILL / L50 fallback),
+    and `silk_bbox` (L3/L4 courtyard — NEVER artificially inflated by +12 mil!):
+      1. `body_collision` / `body_over_pad`: L48 `body_bbox` overlapping foreign `body_bbox` or foreign `pad_bbox` => HARD `error`;
+      2. `silk_courtyard_overlap`: L3/L4 `silk_bbox` overlap `> 2.0 mil` (`> 10.0 mil` error, `2.0..10.0 mil` warning);
+      3. `courtyard_body_clearance`: pad-to-pad net clearance tiered by package pair (`0201/0402` compact vs standard);
+      4. `mounting_hole_keepout`: M2/M2.5/M3/M4+ mounting holes require `>= 50.0 mil` outside outer ring on BOTH faces;
+      5. `silk_collision`: mirror/angle/origin-aware visible designator text vs same-layer text & neighbor body/pad/silk;
+      6. `passive_via_channel_pitch`: 2D-padlocked SMD passive clusters lacking a `>= 24.0 mil` via street.
     """
     from .pcb_metrics import (
+        component_body_bbox,
         component_pad_bbox,
+        component_silk_bbox,
         detect_pcb_mounting_holes,
         estimate_silk_text_bbox,
         is_exempt_structural_component,
         is_smd_two_pin_passive,
+        tiered_pad_clearance_limits,
     )
 
     err_lim = float(courtyard_error_mil)
@@ -3544,34 +3571,48 @@ def audit_placement_dfm_p21(
     mh_min_d = float(min_mounting_hole_diam_mil)
     chan_lim = float(passive_channel_min_mil)
     silk_gap_lim = float(silk_overlap_gap_mil)
+    silk_cy_warn = float(silk_courtyard_warn_mil)
+    silk_cy_err = max(silk_cy_warn, float(silk_courtyard_error_mil))
 
-    # Precompute pad_bboxes and structural exemptions once
+    # Precompute pad/body/silk bboxes and structural exemptions once
     comp_items_by_side: dict[int, list[tuple[str, Any, tuple[float, float, float, float]]]] = {1: [], 2: []}
     pad_bboxes: dict[str, tuple[float, float, float, float]] = {}
+    body_bboxes: dict[str, tuple[float, float, float, float]] = {}
+    silk_bboxes: dict[str, tuple[float, float, float, float]] = {}
     exempt_refs: set[str] = set()
     for des, comp in sorted(pcb.components.items()):
         pb = component_pad_bbox(comp)
+        bb = component_body_bbox(comp)
+        sb = component_silk_bbox(comp)
         pad_bboxes[des] = pb
+        body_bboxes[des] = bb
+        silk_bboxes[des] = sb
         if is_exempt_structural_component(comp):
             exempt_refs.add(des)
             continue
         if comp.layer_id in {1, 2}:
             comp_items_by_side[comp.layer_id].append((des, comp, pb))
 
-    # 1. `courtyard_body_clearance` (spatial-hashed per board side)
+    # 1. 3-Layer envelope checks (body-body, body-pad, silk-courtyard, tiered pad-pad)
+    body_collisions: list[dict[str, Any]] = []
+    body_over_pad: list[dict[str, Any]] = []
+    silk_courtyard_errors: list[dict[str, Any]] = []
+    silk_courtyard_warnings: list[dict[str, Any]] = []
     courtyard_errors: list[dict[str, Any]] = []
     courtyard_warnings: list[dict[str, Any]] = []
     cell_cy = 150.0
     for side_id in (1, 2):
         items = comp_items_by_side[side_id]
         grid: dict[tuple[int, int], list[int]] = {}
-        for idx, (_des, _comp, pb) in enumerate(items):
-            ix0 = int(math.floor((pb[0] - warn_lim) / cell_cy))
-            ix1 = int(math.floor((pb[2] + warn_lim) / cell_cy))
-            iy0 = int(math.floor((pb[1] - warn_lim) / cell_cy))
-            iy1 = int(math.floor((pb[3] + warn_lim) / cell_cy))
-            for gx in range(ix0, ix1 + 1):
-                for gy in range(iy0, iy1 + 1):
+        for idx, (des, _comp, pb) in enumerate(items):
+            bb = body_bboxes[des]
+            sb = silk_bboxes[des]
+            ux1 = min(pb[0], bb[0], sb[0]) - warn_lim
+            uy1 = min(pb[1], bb[1], sb[1]) - warn_lim
+            ux2 = max(pb[2], bb[2], sb[2]) + warn_lim
+            uy2 = max(pb[3], bb[3], sb[3]) + warn_lim
+            for gx in range(int(math.floor(ux1 / cell_cy)), int(math.floor(ux2 / cell_cy)) + 1):
+                for gy in range(int(math.floor(uy1 / cell_cy)), int(math.floor(uy2 / cell_cy)) + 1):
                     grid.setdefault((gx, gy), []).append(idx)
 
         seen_pairs: set[tuple[int, int]] = set()
@@ -3582,6 +3623,7 @@ def audit_placement_dfm_p21(
             for bi in range(blen):
                 i = bucket[bi]
                 d1, c1, b1 = items[i]
+                bd1, sk1 = body_bboxes[d1], silk_bboxes[d1]
                 for bj in range(bi + 1, blen):
                     j = bucket[bj]
                     pair_k = (i, j) if i < j else (j, i)
@@ -3589,15 +3631,80 @@ def audit_placement_dfm_p21(
                         continue
                     seen_pairs.add(pair_k)
                     d2, c2, b2 = items[j]
+                    bd2, sk2 = body_bboxes[d2], silk_bboxes[d2]
+
+                    # 1a. Physical L48 body <-> body collision (HARD error)
+                    g_bb = _rect_signed_gap(bd1, bd2)
+                    if g_bb < -0.05:
+                        mx = 0.5 * (max(bd1[0], bd2[0]) + min(bd1[2], bd2[2]))
+                        my = 0.5 * (max(bd1[1], bd2[1]) + min(bd1[3], bd2[3]))
+                        body_collisions.append(
+                            {
+                                "refs": [d1, d2],
+                                "layer_id": side_id,
+                                "overlap_mil": round(-g_bb, 2),
+                                "gap_mil": round(g_bb, 2),
+                                "footprints": [c1.footprint_name, c2.footprint_name],
+                                "x": round(mx, 2),
+                                "y": round(my, 2),
+                            }
+                        )
+
+                    # 1b. Physical L48 body <-> foreign copper pad collision (HARD error)
+                    g_bp12 = _rect_signed_gap(bd1, b2)
+                    g_bp21 = _rect_signed_gap(bd2, b1)
+                    if min(g_bp12, g_bp21) < -0.05:
+                        if g_bp12 <= g_bp21:
+                            ov_b, ov_p, b_ref, p_ref, g_bp = bd1, b2, d1, d2, g_bp12
+                        else:
+                            ov_b, ov_p, b_ref, p_ref, g_bp = bd2, b1, d2, d1, g_bp21
+                        mx = 0.5 * (max(ov_b[0], ov_p[0]) + min(ov_b[2], ov_p[2]))
+                        my = 0.5 * (max(ov_b[1], ov_p[1]) + min(ov_b[3], ov_p[3]))
+                        body_over_pad.append(
+                            {
+                                "body_ref": b_ref,
+                                "pad_ref": p_ref,
+                                "refs": [d1, d2],
+                                "layer_id": side_id,
+                                "overlap_mil": round(-g_bp, 2),
+                                "gap_mil": round(g_bp, 2),
+                                "x": round(mx, 2),
+                                "y": round(my, 2),
+                            }
+                        )
+
+                    # 1c. L3/L4 silkscreen courtyard overlap (> 2 mil ONLY — NEVER add +12 mil to white frames!)
+                    g_sk_cy = _rect_signed_gap(sk1, sk2)
+                    if g_sk_cy < -silk_cy_warn - 0.05:
+                        mx = 0.5 * (max(sk1[0], sk2[0]) + min(sk1[2], sk2[2]))
+                        my = 0.5 * (max(sk1[1], sk2[1]) + min(sk1[3], sk2[3]))
+                        rec_sk = {
+                            "refs": [d1, d2],
+                            "layer_id": side_id,
+                            "overlap_mil": round(-g_sk_cy, 2),
+                            "gap_mil": round(g_sk_cy, 2),
+                            "footprints": [c1.footprint_name, c2.footprint_name],
+                            "x": round(mx, 2),
+                            "y": round(my, 2),
+                        }
+                        if g_sk_cy < -silk_cy_err - 0.05:
+                            silk_courtyard_errors.append(rec_sk)
+                        else:
+                            silk_courtyard_warnings.append(rec_sk)
+
+                    # 1d. Tiered pad-to-pad clearance (0201/0402 compact vs standard SMT)
+                    t_err, t_warn = tiered_pad_clearance_limits(c1, c2)
+                    eff_err = min(err_lim, t_err)
+                    eff_warn = min(warn_lim, t_warn)
                     if (
-                        b1[2] + warn_lim < b2[0]
-                        or b2[2] + warn_lim < b1[0]
-                        or b1[3] + warn_lim < b2[1]
-                        or b2[3] + warn_lim < b1[1]
+                        b1[2] + eff_warn < b2[0]
+                        or b2[2] + eff_warn < b1[0]
+                        or b1[3] + eff_warn < b2[1]
+                        or b2[3] + eff_warn < b1[1]
                     ):
                         continue
                     gap = _rect_signed_gap(b1, b2)
-                    if gap < err_lim - 0.05:
+                    if gap < eff_err - 0.05:
                         mx = 0.5 * (max(b1[0], b2[0]) + min(b1[2], b2[2]))
                         my = 0.5 * (max(b1[1], b2[1]) + min(b1[3], b2[3]))
                         courtyard_errors.append(
@@ -3606,13 +3713,13 @@ def audit_placement_dfm_p21(
                                 "layer_id": side_id,
                                 "gap_mil": round(gap, 2),
                                 "gap_mm": round(gap * 0.0254, 3),
-                                "required_mil": round(err_lim, 2),
+                                "required_mil": round(eff_err, 2),
                                 "footprints": [c1.footprint_name, c2.footprint_name],
                                 "x": round(mx, 2),
                                 "y": round(my, 2),
                             }
                         )
-                    elif gap < warn_lim - 0.05:
+                    elif gap < eff_warn - 0.05:
                         mx = 0.5 * (max(b1[0], b2[0]) + min(b1[2], b2[2]))
                         my = 0.5 * (max(b1[1], b2[1]) + min(b1[3], b2[3]))
                         courtyard_warnings.append(
@@ -3621,12 +3728,16 @@ def audit_placement_dfm_p21(
                                 "layer_id": side_id,
                                 "gap_mil": round(gap, 2),
                                 "gap_mm": round(gap * 0.0254, 3),
-                                "recommended_mil": round(warn_lim, 2),
+                                "recommended_mil": round(eff_warn, 2),
                                 "footprints": [c1.footprint_name, c2.footprint_name],
                                 "x": round(mx, 2),
                                 "y": round(my, 2),
                             }
                         )
+    body_collisions.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    body_over_pad.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    silk_courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    silk_courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
 
@@ -3728,12 +3839,15 @@ def audit_placement_dfm_p21(
                             }
                         )
 
-        # 3b. Silk text overlapping another non-exempt component's body/pad envelope
+        # 3b. Silk text overlapping another non-exempt component's body / pad / silk envelope
         c_items = comp_items_by_side[copper_lid]
         cgrid: dict[tuple[int, int], list[int]] = {}
-        for ci, (_odes, _oc, opb) in enumerate(c_items):
-            for gx in range(int(math.floor(opb[0] / cell_sk)), int(math.floor(opb[2] / cell_sk)) + 1):
-                for gy in range(int(math.floor(opb[1] / cell_sk)), int(math.floor(opb[3] / cell_sk)) + 1):
+        for ci, (odes, _oc, opb) in enumerate(c_items):
+            obd, osk = body_bboxes[odes], silk_bboxes[odes]
+            ox1, oy1 = min(opb[0], obd[0], osk[0]), min(opb[1], obd[1], osk[1])
+            ox2, oy2 = max(opb[2], obd[2], osk[2]), max(opb[3], obd[3], osk[3])
+            for gx in range(int(math.floor(ox1 / cell_sk)), int(math.floor(ox2 / cell_sk)) + 1):
+                for gy in range(int(math.floor(oy1 / cell_sk)), int(math.floor(oy2 / cell_sk)) + 1):
                     cgrid.setdefault((gx, gy), []).append(ci)
         for des, tb in sitems:
             hit_other: tuple[str, float] | None = None
@@ -3747,7 +3861,14 @@ def audit_placement_dfm_p21(
                         odes, _oc, opb = c_items[ci]
                         if odes == des:
                             continue
-                        g_ob = _rect_signed_gap(tb, opb)
+                        obd, osk = body_bboxes[odes], silk_bboxes[odes]
+                        ub = (
+                            min(opb[0], obd[0], osk[0]),
+                            min(opb[1], obd[1], osk[1]),
+                            max(opb[2], obd[2], osk[2]),
+                            max(opb[3], obd[3], osk[3]),
+                        )
+                        g_ob = _rect_signed_gap(tb, ub)
                         if g_ob < -0.05:
                             if hit_other is None or g_ob < hit_other[1]:
                                 hit_other = (odes, g_ob)
@@ -3831,6 +3952,68 @@ def audit_placement_dfm_p21(
 
     # Assemble P21 findings (severity, item, x, y, msg, fix)
     p21_findings: list[tuple[str, str, float, float, str, str]] = []
+    if body_collisions:
+        bc0 = body_collisions[0]
+        p21_findings.append(
+            (
+                "error",
+                f"P21:body_collision({len(body_collisions)})",
+                float(bc0["x"]),
+                float(bc0["y"]),
+                (
+                    f"P21 3D Body Collision: {len(body_collisions)} same-side component pair(s) have overlapping L48 body_bbox "
+                    f"(worst: {bc0['refs'][0]} <-> {bc0['refs'][1]} on L{bc0['layer_id']} overlap={bc0['overlap_mil']:.2f} mil)."
+                ),
+                "Separate colliding components so L48 body_bbox envelopes never intersect.",
+            )
+        )
+    if body_over_pad:
+        bp0 = body_over_pad[0]
+        p21_findings.append(
+            (
+                "error",
+                f"P21:body_over_pad({len(body_over_pad)})",
+                float(bp0["x"]),
+                float(bp0["y"]),
+                (
+                    f"P21 Body-Over-Foreign-Pad Error: {len(body_over_pad)} component pair(s) have L48 body_bbox intruding "
+                    f"onto foreign copper pads (worst: {bp0['body_ref']} body covers {bp0['pad_ref']} pad by {bp0['overlap_mil']:.2f} mil)."
+                ),
+                "Move components apart so no body envelope covers another component's solder pad.",
+            )
+        )
+    if silk_courtyard_errors:
+        sce0 = silk_courtyard_errors[0]
+        pairs_preview = ", ".join(f"{r['refs'][0]}<->{r['refs'][1]}({r['overlap_mil']:.1f})" for r in silk_courtyard_errors[:5])
+        p21_findings.append(
+            (
+                "error",
+                f"P21:silk_courtyard_collision({len(silk_courtyard_errors)})",
+                float(sce0["x"]),
+                float(sce0["y"]),
+                (
+                    f"P21 Silk Courtyard Collision: {len(silk_courtyard_errors)} same-side pair(s) overlap L3/L4 silk_bbox "
+                    f"by > {silk_cy_err:.1f} mil ({pairs_preview})."
+                ),
+                "Separate components until L3/L4 silkscreen courtyard frames have >= 0-2 mil gap (never stack white boxes).",
+            )
+        )
+    if silk_courtyard_warnings:
+        scw0 = silk_courtyard_warnings[0]
+        pairs_preview = ", ".join(f"{r['refs'][0]}<->{r['refs'][1]}({r['overlap_mil']:.1f})" for r in silk_courtyard_warnings[:5])
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_courtyard_overlap({len(silk_courtyard_warnings)})",
+                float(scw0["x"]),
+                float(scw0["y"]),
+                (
+                    f"P21 Silk Courtyard Overlap: {len(silk_courtyard_warnings)} same-side pair(s) overlap L3/L4 silk_bbox "
+                    f"by ({silk_cy_warn:.1f}, {silk_cy_err:.1f}] mil ({pairs_preview})."
+                ),
+                "Adjust placement slightly so silkscreen courtyard boxes clear each other cleanly (>= 0-2 mil).",
+            )
+        )
     if courtyard_errors:
         ce0 = courtyard_errors[0]
         p21_findings.append(
@@ -3929,12 +4112,38 @@ def audit_placement_dfm_p21(
             )
         )
 
-    p21_error_count = len(courtyard_errors) + len(mh_violations)
+    p21_error_count = (
+        len(body_collisions)
+        + len(body_over_pad)
+        + len(silk_courtyard_errors)
+        + len(courtyard_errors)
+        + len(mh_violations)
+    )
     p21_warning_count = (
-        len(courtyard_warnings) + len(silk_text_overlap) + len(silk_text_over_other_body) + len(cluster_pairs)
+        len(silk_courtyard_warnings)
+        + len(courtyard_warnings)
+        + len(silk_text_overlap)
+        + len(silk_text_over_other_body)
+        + len(cluster_pairs)
     )
     return {
         "summary": {
+            "body_collisions": {
+                "count": len(body_collisions),
+                "items": body_collisions[:30],
+            },
+            "body_over_pad": {
+                "count": len(body_over_pad),
+                "items": body_over_pad[:30],
+            },
+            "silk_courtyard_overlap": {
+                "warn_overlap_mil": round(silk_cy_warn, 2),
+                "error_overlap_mil": round(silk_cy_err, 2),
+                "error_count": len(silk_courtyard_errors),
+                "warning_count": len(silk_courtyard_warnings),
+                "errors": silk_courtyard_errors[:30],
+                "warnings": silk_courtyard_warnings[:30],
+            },
             "courtyard_body_clearance": {
                 "error_limit_mil": round(err_lim, 2),
                 "warning_limit_mil": round(warn_lim, 2),
@@ -3985,6 +4194,600 @@ def audit_placement_dfm_p21(
     }
 
 
+_EDGE_CONN_REF_RE = re.compile(
+    r"^(?:J|CN|SW|CON|P|USB|HDMI|RJ|TF|SIM|JACK|KEY|BTN|CARD|TYPEC|FPC)\d*[A-Za-z0-9_]*$",
+    re.IGNORECASE,
+)
+_NON_CONN_REF_RE = re.compile(r"^(?:U|R|C|L|D|Q|F|X|Y|FB|LED|TVS|RV|RLY|TP|MH|MARK|FID|ZD|MK)\d", re.IGNORECASE)
+_MECH_PAD_NET_OK_RE = re.compile(
+    r"^(?:|NC|DNC\d*|N/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|FGND\w*|SGND\w*|CGND\w*|CHASSIS\w*|SHIELD\w*|EARTH\w*|PE|VSS\w*|SHELL\w*|MOUNT\w*|MECH\w*)$",
+    re.IGNORECASE,
+)
+
+
+def _board_straight_edge_spans(
+    outline_pts: list[tuple[float, float]],
+    *,
+    tol: float = 0.75,
+) -> tuple[tuple[float, float, float, float], dict[str, tuple[float, float] | None]]:
+    bb = (
+        min(p[0] for p in outline_pts),
+        min(p[1] for p in outline_pts),
+        max(p[0] for p in outline_pts),
+        max(p[1] for p in outline_pts),
+    )
+    spans: dict[str, tuple[float, float] | None] = {"left": None, "right": None, "bottom": None, "top": None}
+
+    def _upd(key: str, lo: float, hi: float) -> None:
+        cur = spans[key]
+        if cur is None or (hi - lo) > (cur[1] - cur[0]):
+            spans[key] = (lo, hi)
+
+    n = len(outline_pts)
+    for i in range(n):
+        a = outline_pts[i]
+        b = outline_pts[(i + 1) % n]
+        if abs(a[0] - bb[0]) <= tol and abs(b[0] - bb[0]) <= tol:
+            _upd("left", min(a[1], b[1]), max(a[1], b[1]))
+        if abs(a[0] - bb[2]) <= tol and abs(b[0] - bb[2]) <= tol:
+            _upd("right", min(a[1], b[1]), max(a[1], b[1]))
+        if abs(a[1] - bb[1]) <= tol and abs(b[1] - bb[1]) <= tol:
+            _upd("bottom", min(a[0], b[0]), max(a[0], b[0]))
+        if abs(a[1] - bb[3]) <= tol and abs(b[1] - bb[3]) <= tol:
+            _upd("top", min(a[0], b[0]), max(a[0], b[0]))
+    return bb, spans
+
+
+def audit_board_edge_overhang(
+    pcb: ParsedPcb,
+    *,
+    board_plan: Any | None = None,
+    edge_margin_mil: float = 0.0,
+    max_overhang_ratio: float = 0.50,
+    warn_overhang_ratio: float = 0.35,
+) -> dict[str, Any]:
+    """Gate P22: Rounded-polygon component containment & edge-connector overhang hard gate (Wave 7.5)."""
+    from .pcb_metrics import component_body_bbox, is_exempt_structural_component
+
+    poly = list(pcb.board_outline or ())
+    findings: list[tuple[str, str, float, float, str, str]] = []
+    violations: list[dict[str, Any]] = []
+    warnings_list: list[dict[str, Any]] = []
+    exempt_connectors: list[dict[str, Any]] = []
+
+    if len(poly) < 3:
+        return {
+            "summary": {
+                "status": "UNMEASURED_MISSING_OUTLINE",
+                "error_count": 0,
+                "warning_count": 0,
+                "violations": [],
+                "warnings": [],
+                "exempt_connectors": [],
+            },
+            "findings": [],
+        }
+
+    comps_all = [c for c in pcb.components.values() if c.pads]
+    if comps_all:
+        inside_centers = sum(1 for c in comps_all if point_in_polygon(c.x, c.y, poly, eps=2.0))
+        if inside_centers < max(1, int(0.5 * len(comps_all))):
+            return {
+                "summary": {
+                    "status": "UNMEASURED_OPEN_OUTLINE",
+                    "centers_inside": inside_centers,
+                    "components_total": len(comps_all),
+                    "error_count": 0,
+                    "warning_count": 0,
+                    "violations": [],
+                    "warnings": [],
+                    "exempt_connectors": [],
+                },
+                "findings": [],
+            }
+
+    obb, flat_spans = _board_straight_edge_spans(poly)
+    edge_decls = dict(getattr(board_plan, "edge_connectors", None) or {}) if board_plan is not None else {}
+    eps = 0.5
+    margin = max(0.0, float(edge_margin_mil))
+
+    for des, comp in sorted(pcb.components.items()):
+        if not comp.pads or is_exempt_structural_component(comp):
+            continue
+        bb = component_body_bbox(comp)
+        sample_pts = (
+            (bb[0], bb[1]),
+            (bb[2], bb[1]),
+            (bb[2], bb[3]),
+            (bb[0], bb[3]),
+            (0.5 * (bb[0] + bb[2]), bb[1]),
+            (0.5 * (bb[0] + bb[2]), bb[3]),
+            (bb[0], 0.5 * (bb[1] + bb[3])),
+            (bb[2], 0.5 * (bb[1] + bb[3])),
+        )
+        outside = [pt for pt in sample_pts if not point_in_polygon(pt[0], pt[1], poly, eps=0.5)]
+        if not outside:
+            if margin > 0.0:
+                gap_e = min(_poly_point_dist(poly, px, py) for px, py in sample_pts[:4])
+                if gap_e < margin - 0.1:
+                    warnings_list.append(
+                        {"ref": des, "reason": "tight_board_edge_margin", "gap_mil": round(gap_e, 2), "x": round(comp.x, 1), "y": round(comp.y, 1)}
+                    )
+            continue
+
+        decl = edge_decls.get(des)
+        is_conn = bool(decl) or (not _NON_CONN_REF_RE.match(des) and bool(_EDGE_CONN_REF_RE.match(des)))
+        cx_c, cy_c = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+        if not is_conn:
+            rec_v = {
+                "ref": des,
+                "reason": "non_connector_off_board",
+                "body_bbox_mil": [round(v, 2) for v in bb],
+                "x": round(cx_c, 1),
+                "y": round(cy_c, 1),
+            }
+            violations.append(rec_v)
+            findings.append(
+                (
+                    "error",
+                    f"P22:{des}(off_board)",
+                    cx_c,
+                    cy_c,
+                    f"Component {des} body_bbox {[round(v, 1) for v in bb]} extends outside the rounded board outline.",
+                    f"Move {des} fully inside the rounded board outline polygon.",
+                )
+            )
+            continue
+
+        over_sides: list[tuple[str, float, float]] = []
+        if obb[0] - bb[0] > eps:
+            over_sides.append(("left", obb[0] - bb[0], max(1.0, bb[2] - bb[0])))
+        if bb[2] - obb[2] > eps:
+            over_sides.append(("right", bb[2] - obb[2], max(1.0, bb[2] - bb[0])))
+        if obb[1] - bb[1] > eps:
+            over_sides.append(("bottom", obb[1] - bb[1], max(1.0, bb[3] - bb[1])))
+        if bb[3] - obb[3] > eps:
+            over_sides.append(("top", bb[3] - obb[3], max(1.0, bb[3] - bb[1])))
+
+        elec_out = [
+            f"{des}.{p.num}"
+            for p in comp.pads
+            if not _MECH_PAD_NET_OK_RE.match(str(p.net or "").strip())
+            and not point_in_polygon(p.x, p.y, poly, eps=0.5)
+        ]
+        err_reason = ""
+        side_name = over_sides[0][0] if len(over_sides) == 1 else ""
+        over_mil = over_sides[0][1] if len(over_sides) == 1 else 0.0
+        over_ratio = (over_sides[0][1] / over_sides[0][2]) if len(over_sides) == 1 else 1.0
+
+        if len(over_sides) > 1:
+            err_reason = "multi_side_overhang"
+        elif len(over_sides) == 0:
+            err_reason = "corner_arc_protrusion"
+        else:
+            flat = flat_spans.get(side_name)
+            perp_lo, perp_hi = (bb[1], bb[3]) if side_name in {"left", "right"} else (bb[0], bb[2])
+            if flat is None or perp_lo < flat[0] - eps or perp_hi > flat[1] + eps:
+                err_reason = "corner_arc_protrusion"
+            elif isinstance(decl, dict):
+                decl_side = str(decl.get("socket_side") or decl.get("side") or "").strip().lower()
+                decl_max = decl.get("max_overhang_mil", decl.get("overhang_mil"))
+                if decl_side and decl_side != side_name:
+                    err_reason = "non_socket_side_overhang"
+                elif decl_max is not None and over_mil > float(decl_max) + 0.5:
+                    err_reason = "exceeds_declared_overhang"
+            if not err_reason and over_ratio >= max_overhang_ratio:
+                err_reason = "overhang_exceeds_half_body"
+            if not err_reason and elec_out:
+                err_reason = "electrical_pad_off_board"
+
+        if err_reason:
+            rec_v = {
+                "ref": des,
+                "reason": err_reason,
+                "side": side_name or None,
+                "overhang_mil": round(over_mil, 2),
+                "overhang_ratio": round(over_ratio, 3),
+                "electrical_pads_outside": elec_out[:8],
+                "body_bbox_mil": [round(v, 2) for v in bb],
+                "x": round(cx_c, 1),
+                "y": round(cy_c, 1),
+            }
+            violations.append(rec_v)
+            findings.append(
+                (
+                    "error",
+                    f"P22:{des}({err_reason})",
+                    cx_c,
+                    cy_c,
+                    (
+                        f"Edge connector {des} violates rounded board-edge containment ({err_reason}): "
+                        f"side={side_name or 'corner'}, overhang={over_mil:.1f} mil ({over_ratio * 100:.0f}% of body), "
+                        f"elec_out={elec_out[:4]}."
+                    ),
+                    f"Align {des} so only its declared socket side sits on a flat straight edge clear of corner arcs and < 50% overhang.",
+                )
+            )
+        else:
+            info_c = {
+                "ref": des,
+                "side": side_name,
+                "overhang_mil": round(over_mil, 2),
+                "overhang_ratio": round(over_ratio, 3),
+                "x": round(cx_c, 1),
+                "y": round(cy_c, 1),
+            }
+            exempt_connectors.append(info_c)
+            if over_ratio >= warn_overhang_ratio:
+                warnings_list.append({**info_c, "reason": "deep_connector_overhang_verify_3d"})
+                findings.append(
+                    (
+                        "warning",
+                        f"P22:{des}(deep_overhang)",
+                        cx_c,
+                        cy_c,
+                        (
+                            f"Edge connector {des} overhangs {side_name} edge by {over_mil:.1f} mil "
+                            f"({over_ratio * 100:.0f}% of 2D L48 body); verify 3D metal/plastic shell clearance."
+                        ),
+                        "Check 3D top/bottom/iso render to confirm real 3D housing is mechanically supported.",
+                    )
+                )
+
+    return {
+        "summary": {
+            "status": "CHECKED",
+            "error_count": len(violations),
+            "warning_count": len(warnings_list),
+            "violations": violations[:40],
+            "warnings": warnings_list[:40],
+            "exempt_connectors": exempt_connectors[:40],
+        },
+        "findings": findings,
+    }
+
+
+def audit_via_body_and_pad_dfm(
+    pcb: ParsedPcb,
+    *,
+    min_foreign_pad_gap_mil: float = 2.0,
+    bga_vippo: bool | None = None,
+) -> dict[str, Any]:
+    """Gate P23: Through-via encroachment into foreign SMD pads (HARD error) & foreign compact bodies (warning)."""
+    from .eprj3_parser import active_copper_layers
+    from .pcb_metrics import (
+        component_body_bbox,
+        detect_bga_arrays,
+        is_exempt_bga_vippo_pad,
+        is_exempt_structural_component,
+    )
+
+    pad_errors: list[dict[str, Any]] = []
+    body_warnings: list[dict[str, Any]] = []
+    findings: list[tuple[str, str, float, float, str, str]] = []
+    layer_cnt = len(active_copper_layers(pcb))
+    bga_enabled = bool(bga_vippo) if bga_vippo is not None else (layer_cnt >= 6)
+    bga_arrays = detect_bga_arrays(pcb) if bga_enabled else []
+    passive_or_small_re = re.compile(r"^(?:R|C|L|FB|D|LED|TVS|Q|U)\d+$", re.IGNORECASE)
+
+    comps_list = [
+        (des, comp, component_body_bbox(comp))
+        for des, comp in sorted(pcb.components.items())
+        if comp.pads and not is_exempt_structural_component(comp)
+    ]
+
+    for v in pcb.vias:
+        vr = 0.5 * float(v.via_d)
+        vnet_u = (v.net or "").strip().upper()
+        for des, comp, bb in comps_list:
+            pb = comp.pad_bbox
+            if v.x + vr + min_foreign_pad_gap_mil < min(bb[0], pb[0]) - 30.0:
+                continue
+            if v.x - vr - min_foreign_pad_gap_mil > max(bb[2], pb[2]) + 30.0:
+                continue
+            if v.y + vr + min_foreign_pad_gap_mil < min(bb[1], pb[1]) - 30.0:
+                continue
+            if v.y - vr - min_foreign_pad_gap_mil > max(bb[3], pb[3]) + 30.0:
+                continue
+
+            owns_via = any(
+                (
+                    (p.net or "").strip().upper() == vnet_u
+                    or (bga_enabled and is_exempt_bga_vippo_pad(bga_arrays, des, p, layer_cnt, bga_vippo=bga_vippo))
+                )
+                and (p.x - 0.5 * p.width - 2.0) <= v.x <= (p.x + 0.5 * p.width + 2.0)
+                and (p.y - 0.5 * p.height - 2.0) <= v.y <= (p.y + 0.5 * p.height + 2.0)
+                for p in comp.pads
+            )
+            if owns_via:
+                continue
+
+            for p in comp.pads:
+                if p.layer_id not in {1, 2, 12}:
+                    continue
+                if (p.net or "").strip().upper() == vnet_u:
+                    continue
+                if str(getattr(p, "pad_shape", "") or "").upper() in {"ELLIPSE", "CIRCLE"} and abs(p.width - p.height) <= 0.1:
+                    gap = math.hypot(v.x - p.x, v.y - p.y) - 0.5 * p.width - vr
+                else:
+                    gap = _rect_point_gap(
+                        p.x - 0.5 * p.width,
+                        p.y - 0.5 * p.height,
+                        p.x + 0.5 * p.width,
+                        p.y + 0.5 * p.height,
+                        v.x,
+                        v.y,
+                    ) - vr
+                if gap < min_foreign_pad_gap_mil - 0.05:
+                    pad_errors.append(
+                        {
+                            "via_id": v.via_id,
+                            "via_net": v.net,
+                            "hit_pad": f"{des}.{p.num}",
+                            "pad_net": p.net,
+                            "gap_mil": round(gap, 2),
+                            "x": round(v.x, 1),
+                            "y": round(v.y, 1),
+                        }
+                    )
+                    break
+
+            if (
+                passive_or_small_re.match(des)
+                and len(comp.pads) < 40
+                and not any((p.net or "").strip().upper() == vnet_u for p in comp.pads)
+                and (bb[0] + 1.0) <= v.x <= (bb[2] - 1.0)
+                and (bb[1] + 1.0) <= v.y <= (bb[3] - 1.0)
+            ):
+                body_warnings.append(
+                    {
+                        "via_id": v.via_id,
+                        "via_net": v.net,
+                        "component": des,
+                        "comp_layer_id": comp.layer_id,
+                        "footprint": comp.footprint_name,
+                        "x": round(v.x, 1),
+                        "y": round(v.y, 1),
+                    }
+                )
+
+    if pad_errors:
+        pe0 = pad_errors[0]
+        findings.append(
+            (
+                "error",
+                f"P23:via_foreign_pad({len(pad_errors)})",
+                float(pe0["x"]),
+                float(pe0["y"]),
+                (
+                    f"P23 Via-to-Foreign-Pad Error: {len(pad_errors)} via(s) encroach within < {min_foreign_pad_gap_mil:.1f} mil "
+                    f"of foreign SMD pads (worst: VIA({pe0['via_net']}) <-> {pe0['hit_pad']}({pe0['pad_net']}) gap={pe0['gap_mil']:.2f} mil)."
+                ),
+                "Move the via clear of foreign SMD pads by >= 4.0-5.5 mil solder-mask web clearance.",
+            )
+        )
+    if body_warnings:
+        bw0 = body_warnings[0]
+        sample = ", ".join(dict.fromkeys(f"{r['via_net']}@{r['component']}" for r in body_warnings[:6]))
+        findings.append(
+            (
+                "warning",
+                f"P23:via_in_foreign_body({len(body_warnings)})",
+                float(bw0["x"]),
+                float(bw0["y"]),
+                (
+                    f"P23 Via Under Foreign Body Warning: {len(body_warnings)} via(s) land inside foreign compact component/inductor bodies "
+                    f"({sample})."
+                ),
+                "Keep foreign signal/ground vias outside SMD passive, power-inductor, and small-IC bodies when routing space allows.",
+            )
+        )
+
+    return {
+        "summary": {
+            "foreign_pad_errors": len(pad_errors),
+            "foreign_body_warnings": len(body_warnings),
+            "pad_errors": pad_errors[:30],
+            "body_warnings": body_warnings[:30],
+        },
+        "findings": findings,
+    }
+
+
+def audit_power_and_system_advisories(
+    pcb: ParsedPcb,
+    *,
+    board_plan: Any | None = None,
+    buck_min_copper_width_mil: float = 10.0,
+    power_min_width_mil: float = 8.0,
+) -> dict[str, Any]:
+    """Gates P24/P25 & non-blocking system-level advisories (Wave 7.5)."""
+    from .pcb_metrics import GND_NET_RE, POWER_RAIL_RE, detect_pcb_mounting_holes
+
+    exemptions = (
+        {str(x).strip().upper() for x in (getattr(board_plan, "exemptions", None) or ())}
+        if board_plan is not None
+        else set()
+    )
+    findings: list[tuple[str, str, str, float, float, str, str]] = []
+
+    pours_by_net_u: dict[str, list[Any]] = {}
+    for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
+        if pr.net:
+            pours_by_net_u.setdefault(pr.net.strip().upper(), []).append(pr)
+
+    tracks_by_net: dict[str, list[PcbTrack]] = {}
+    for t in pcb.tracks:
+        if t.net:
+            tracks_by_net.setdefault(t.net, []).append(t)
+
+    sw_ind_re = re.compile(r"(?:^|_)(?:SW|LX|PH)(?:$|_|\d)|BUCK.*SW|SW_?\d*$", re.IGNORECASE)
+    rf_net_re = re.compile(r"(?:^|_)(?:RF|ANT|WIFI|BLE|BT|2G4)(?:$|_|\d)", re.IGNORECASE)
+    buck_thin: list[dict[str, Any]] = []
+    for des, comp in sorted(pcb.components.items()):
+        if not re.match(r"^L\d+$", des, re.IGNORECASE) or len(comp.pads) != 2:
+            continue
+        p0, p1 = comp.pads[0], comp.pads[1]
+        n0, n1 = (p0.net or "").strip(), (p1.net or "").strip()
+        if rf_net_re.search(n0) or rf_net_re.search(n1):
+            continue
+        val_s = f"{comp.value} {comp.mpn}".upper()
+        if re.search(r"\b\d+(?:\.\d+)?\s*NH\b", val_s):
+            continue
+        sw_net = n0 if sw_ind_re.search(n0) else (n1 if sw_ind_re.search(n1) else "")
+        out_net = n1 if sw_net == n0 else n0
+        if not sw_net or not out_net:
+            continue
+        has_ic = any(
+            re.match(r"^U\d+$", ud, re.IGNORECASE) and any(up.net == sw_net for up in uc.pads)
+            for ud, uc in pcb.components.items()
+        )
+        if not has_ic:
+            continue
+        for rail_n in (sw_net, out_net):
+            has_pour = bool(pours_by_net_u.get(rail_n.upper()))
+            r_trks = tracks_by_net.get(rail_n, [])
+            if has_pour or not r_trks:
+                continue
+            max_w = max(float(t.width) for t in r_trks)
+            if max_w < buck_min_copper_width_mil - 0.1:
+                buck_thin.append(
+                    {
+                        "inductor": des,
+                        "net": rail_n,
+                        "max_width_mil": round(max_w, 2),
+                        "track_count": len(r_trks),
+                        "x": round(comp.x, 1),
+                        "y": round(comp.y, 1),
+                    }
+                )
+    if buck_thin and "P24_BUCK_POWER_LOOP_THIN" not in exemptions:
+        bt0 = buck_thin[0]
+        findings.append(
+            (
+                "P24_BUCK_POWER_LOOP_THIN",
+                "warning",
+                f"P24:{bt0['inductor']}/{bt0['net']}",
+                float(bt0["x"]),
+                float(bt0["y"]),
+                (
+                    f"Buck switching loop has {len(buck_thin)} thin rail(s) without copper pour/fill backing "
+                    f"(e.g. {bt0['inductor']} net '{bt0['net']}' max_width={bt0['max_width_mil']:.1f} mil < {buck_min_copper_width_mil:.1f} mil)."
+                ),
+                "Widen SW/VIN/VOUT switching loop copper or add a compact local copper fill/pour to minimize parasitic inductance and IR drop.",
+            )
+        )
+
+    pwr_ctrl_re = re.compile(r"(?:_EN|_PG|_PGOOD|_SNS|_SENSE|_FB|_ADC|_MON|_DET|_SEL|_RST|_ALERT|_FAULT|_SHDN)$", re.IGNORECASE)
+    thin_pwr_rails: list[dict[str, Any]] = []
+    for net_n, r_trks in sorted(tracks_by_net.items()):
+        nu = net_n.strip().upper()
+        if not nu or GND_NET_RE.match(nu) or pwr_ctrl_re.search(nu):
+            continue
+        if not POWER_RAIL_RE.match(nu):
+            continue
+        if pours_by_net_u.get(nu):
+            continue
+        widths = sorted(float(t.width) for t in r_trks)
+        max_w = widths[-1]
+        if max_w < power_min_width_mil - 0.1 and len(r_trks) >= 2:
+            t0 = r_trks[0]
+            thin_pwr_rails.append(
+                {
+                    "net": net_n,
+                    "track_count": len(r_trks),
+                    "min_width_mil": round(widths[0], 2),
+                    "median_width_mil": round(widths[len(widths) // 2], 2),
+                    "max_width_mil": round(max_w, 2),
+                    "x": round(0.5 * (t0.x1 + t0.x2), 1),
+                    "y": round(0.5 * (t0.y1 + t0.y2), 1),
+                }
+            )
+    if thin_pwr_rails and "P25_POWER_RAIL_THIN_TRACE" not in exemptions:
+        tp0 = thin_pwr_rails[0]
+        names = ", ".join(f"{r['net']}({r['max_width_mil']:.1f}mil)" for r in thin_pwr_rails[:5])
+        findings.append(
+            (
+                "P25_POWER_RAIL_THIN_TRACE",
+                "warning",
+                f"P25:{len(thin_pwr_rails)} rail(s)",
+                float(tp0["x"]),
+                float(tp0["y"]),
+                (
+                    f"Power-tier trace width advisory: {len(thin_pwr_rails)} power rail(s) have no pour/fill backing and "
+                    f"max track width < {power_min_width_mil:.1f} mil ({names})."
+                ),
+                "Use tiered widths (e.g. >= 12-20 mil or power plane/pour) for main supply rails according to actual load current.",
+            )
+        )
+
+    bare_rf_re = re.compile(r"(?:ESP32[-_ ]?(?:S3|C3|C6|C2|H2|S2)|NRF5[234]\d*|STM32WB\d*)", re.IGNORECASE)
+    module_re = re.compile(r"(?:WROOM|WROVER|MINI|MOD(?:ULE)?|U\.FL|STAMP|SOLDER_MODULE)", re.IGNORECASE)
+    ant_re = re.compile(r"(?:^ANT\d*$|^AE\d*$|U\.?FL|IPEX|SMA|2450AT|CERAMIC.?ANT|PCB.?ANT|ANTENNA)", re.IGNORECASE)
+    has_antenna = any(
+        ant_re.search(f"{des} {c.mpn} {c.value} {c.footprint_name}")
+        for des, c in pcb.components.items()
+    ) or any(
+        re.search(r"(?:^|_)(?:ANT|RF_OUT|RF_ANT|WIFI_ANT|BLE_ANT)(?:$|_)", p.net or "", re.IGNORECASE)
+        for c in pcb.components.values()
+        for p in c.pads
+    )
+    bare_rf_chips = [
+        (des, c)
+        for des, c in sorted(pcb.components.items())
+        if re.match(r"^U\d+$", des, re.IGNORECASE)
+        and bare_rf_re.search(f"{c.mpn} {c.value}")
+        and not module_re.search(f"{c.mpn} {c.value} {c.footprint_name}")
+    ]
+    rf_advisory = False
+    if bare_rf_chips and not has_antenna and "ADVISORY_RF_ANTENNA_MISSING" not in exemptions:
+        rf_advisory = True
+        rd, rc = bare_rf_chips[0]
+        findings.append(
+            (
+                "ADVISORY_RF_ANTENNA_MISSING",
+                "warning",
+                f"RF:{rd}",
+                round(rc.x, 1),
+                round(rc.y, 1),
+                (
+                    f"Bare wireless chip {rd} ({rc.mpn or rc.value}) detected with no antenna connector/ceramic antenna "
+                    f"or RF matching network on the board."
+                ),
+                "Add a 50-ohm pi-match + antenna (IPEX/ceramic/PCB) or declare exemption if RF is intentionally unused.",
+            )
+        )
+
+    mh_count = len(detect_pcb_mounting_holes(pcb))
+    mh_advisory = False
+    if mh_count == 0 and "ADVISORY_NO_MOUNTING_HOLES" not in exemptions:
+        mh_advisory = True
+        bx1, by1, bx2, by2 = pcb.board_bbox
+        findings.append(
+            (
+                "ADVISORY_NO_MOUNTING_HOLES",
+                "warning",
+                "MECH:mounting_holes(0)",
+                round(0.5 * (bx1 + bx2), 1),
+                round(0.5 * (by1 + by2), 1),
+                "Board has 0 detected mounting holes (M2/M2.5/M3/M4+); confirm mechanical enclosure mounting plan.",
+                "Add corner mounting holes or explicitly exempt if this board is press-fit / adhesive / plug-in mounted.",
+            )
+        )
+
+    return {
+        "summary": {
+            "buck_thin_rails": buck_thin,
+            "thin_power_rails": thin_pwr_rails,
+            "bare_rf_missing_antenna": rf_advisory,
+            "mounting_holes_detected": mh_count,
+            "missing_mounting_holes_advisory": mh_advisory,
+            "exemptions_active": sorted(exemptions),
+        },
+        "findings": findings,
+    }
+
+
 def format_pcb_audit_text(report: dict[str, Any]) -> str:
     """Format a concise human-readable PCB audit text report with prominent P20 & P21 craftsmanship metrics."""
     sm = report.get("summary") or {}
@@ -3994,6 +4797,13 @@ def format_pcb_audit_text(report: dict[str, Any]) -> str:
     p21_mh = p21.get("mounting_hole_keepout") or {}
     p21_sk = p21.get("silk_collision") or {}
     p21_pv = p21.get("passive_via_channel_pitch") or {}
+    p21_bc = p21.get("body_collisions") or {}
+    p21_bp = p21.get("body_over_pad") or {}
+    p21_sc = p21.get("silk_courtyard_overlap") or {}
+    p22 = sm.get("board_edge_overhang_p22") or {}
+    p23 = sm.get("via_body_pad_dfm_p23") or {}
+    hlth = sm.get("layout_health_profile") or {}
+    cov = hlth.get("body_area_coverage_pct") or {}
     status = "PASS" if report.get("passed") else "FAIL"
     lines = [
         f"=== AgentEDA-Flow PCB Audit: {report.get('pcb_title', 'PCB')} [{status}] ===",
@@ -4016,14 +4826,28 @@ def format_pcb_audit_text(report: dict[str, Any]) -> str:
         ),
         "--- P21 IPC-7351 Placement DFM & Craftsmanship Audit ---",
         (
-            f"  courtyard_body_clearance : errors={p21_cy.get('error_count', 0)} (<{p21_cy.get('error_limit_mil', 8.0)} mil), "
-            f"warnings={p21_cy.get('warning_count', 0)} (<{p21_cy.get('warning_limit_mil', 12.0)} mil)\n"
+            f"  body_collision           : {p21_bc.get('count', 0)} | body_over_pad={p21_bp.get('count', 0)}\n"
+            f"  silk_courtyard_overlap   : errors={p21_sc.get('error_count', 0)} (>{p21_sc.get('error_overlap_mil', 10.0)} mil), "
+            f"warnings={p21_sc.get('warning_count', 0)} (>{p21_sc.get('warn_overlap_mil', 2.0)} mil)\n"
+            f"  courtyard_body_clearance : errors={p21_cy.get('error_count', 0)}, "
+            f"warnings={p21_cy.get('warning_count', 0)} (tiered by package)\n"
             f"  mounting_hole_keepout    : violations={p21_mh.get('violation_count', 0)} "
             f"(holes={p21_mh.get('mounting_holes_detected', 0)}, keepout={p21_mh.get('keepout_margin_mil', 50.0)} mil)\n"
             f"  silk_collision           : silk_over_silk={p21_sk.get('silk_text_overlap_count', 0)}, "
             f"silk_over_body={p21_sk.get('silk_text_over_other_body_count', 0)}\n"
             f"  passive_via_channel_pitch: cluster_pairs={p21_pv.get('cluster_pair_count', 0)} "
             f"(padlocked={p21_pv.get('padlocked_passives_count', 0)}, raw<24mil={p21_pv.get('raw_tight_pair_count', 0)})"
+        ),
+        "--- P22 Edge Overhang / P23 Via-Body / Diagnostic Health (Non-Blocking) ---",
+        (
+            f"  P22 edge/overhang        : status={p22.get('status', 'UNMEASURED')}, errors={p22.get('error_count', 0)}, "
+            f"warnings={p22.get('warning_count', 0)}, exempt_conn={len(p22.get('exempt_connectors') or ())}\n"
+            f"  P23 via foreign pad/body : pad_errors={p23.get('foreign_pad_errors', 0)}, "
+            f"body_warnings={p23.get('foreign_body_warnings', 0)}\n"
+            f"  health (diag only)       : body_cov_total={cov.get('total_pct', 0)}% "
+            f"(T={cov.get('top_pct', 0)}%/B={cov.get('bottom_pct', 0)}%), "
+            f"max_empty={hlth.get('largest_contiguous_empty_pct', 0)}%, "
+            f"iso_long={hlth.get('long_isolated_track_pct', 'N/A')}"
         ),
     ]
     findings = report.get("findings") or []
@@ -4119,11 +4943,24 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
             f'<line x1="{tx(t.x1):.1f}" y1="{ty(t.y1):.1f}" x2="{tx(t.x2):.1f}" y2="{ty(t.y2):.1f}" stroke="{col}" stroke-width="{sw:.1f}" stroke-linecap="round" stroke-opacity="0.72"/>'
         )
 
-    # Component courtyards + pads
+    # 3-Layer Component Envelopes: L48 Body (translucent) + L3/L4 Silk Courtyard White Frames + Pads
+    from .pcb_metrics import component_body_bbox, component_silk_bbox, estimate_silk_text_bbox
+
     for des, comp in pcb.components.items():
-        cx1, cy1, cx2, cy2 = comp.bbox
+        bd = component_body_bbox(comp)
+        sk = component_silk_bbox(comp)
+        b_fill = "#F59E0B" if comp.layer_id == 1 else "#38BDF8"
+        # Semi-transparent L48 body envelope
         svg.append(
-            f'<rect x="{tx(cx1):.1f}" y="{ty(cy2):.1f}" width="{max(2.0, (cx2 - cx1) * scale):.1f}" height="{max(2.0, (cy2 - cy1) * scale):.1f}" fill="none" stroke="#475569" stroke-width="0.8" stroke-opacity="0.65"/>'
+            f'<rect x="{tx(bd[0]):.1f}" y="{ty(bd[3]):.1f}" width="{max(2.0, (bd[2] - bd[0]) * scale):.1f}" '
+            f'height="{max(2.0, (bd[3] - bd[1]) * scale):.1f}" fill="{b_fill}" fill-opacity="0.18" '
+            f'stroke="{b_fill}" stroke-width="0.9" stroke-opacity="0.6"/>'
+        )
+        # L3/L4 silk courtyard box (white dashed)
+        svg.append(
+            f'<rect x="{tx(sk[0]):.1f}" y="{ty(sk[3]):.1f}" width="{max(2.0, (sk[2] - sk[0]) * scale):.1f}" '
+            f'height="{max(2.0, (sk[3] - sk[1]) * scale):.1f}" fill="none" stroke="#E2E8F0" '
+            f'stroke-width="0.8" stroke-opacity="0.72" stroke-dasharray="2,1.5"/>'
         )
         for pad in comp.pads:
             pw = max(1.5, pad.width * scale)
@@ -4132,10 +4969,53 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
             svg.append(
                 f'<rect x="{tx(pad.x) - pw / 2:.1f}" y="{ty(pad.y) - ph / 2:.1f}" width="{pw:.1f}" height="{ph:.1f}" fill="{pcol}" fill-opacity="0.82"/>'
             )
-        if max(cx2 - cx1, cy2 - cy1) * scale >= 18.0:
+        if max(sk[2] - sk[0], sk[3] - sk[1]) * scale >= 16.0:
             svg.append(
-                f'<text x="{tx(comp.x):.1f}" y="{ty(comp.y) + 3:.1f}" text-anchor="middle" fill="#CBD5E1" font-family="Consolas, monospace" font-size="9">{html.escape(des)}</text>'
+                f'<text x="{tx(comp.x):.1f}" y="{ty(comp.y) + 3:.1f}" text-anchor="middle" fill="#CBD5E1" font-family="Consolas, monospace" font-size="8.5">{html.escape(des)}</text>'
             )
+
+    # Real Designator silkscreen text bounding boxes
+    for st in pcb.silk_texts:
+        txt_s = st.text.strip()
+        if txt_s not in pcb.components or st.layer_id not in {3, 4}:
+            continue
+        tb = estimate_silk_text_bbox(st.x, st.y, txt_s, float(st.font_size or 40.0), float(st.angle), str(getattr(st, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"), mirror=bool(st.mirror))
+        tcol = "#FDE047" if st.layer_id == 3 else "#67E8F9"
+        svg.append(
+            f'<rect x="{tx(tb[0]):.1f}" y="{ty(tb[3]):.1f}" width="{max(1.5, (tb[2] - tb[0]) * scale):.1f}" '
+            f'height="{max(1.5, (tb[3] - tb[1]) * scale):.1f}" fill="none" stroke="{tcol}" stroke-width="0.6" stroke-opacity="0.7"/>'
+        )
+
+    # Red highlight overlays on collisions, overhangs & via-in-body findings
+    p21_s = sm.get("placement_dfm_p21") or {}
+    p22_s = sm.get("board_edge_overhang_p22") or {}
+    p23_s = sm.get("via_body_pad_dfm_p23") or {}
+    for hit_item in (
+        *(p21_s.get("body_collisions") or {}).get("items", ()),
+        *(p21_s.get("body_over_pad") or {}).get("items", ()),
+        *(p21_s.get("silk_courtyard_overlap") or {}).get("errors", ()),
+    ):
+        for hr in hit_item.get("refs", ()):
+            hc = pcb.components.get(hr)
+            if hc is None:
+                continue
+            hs = component_silk_bbox(hc)
+            svg.append(
+                f'<rect x="{tx(hs[0]) - 2:.1f}" y="{ty(hs[3]) - 2:.1f}" width="{max(4.0, (hs[2] - hs[0]) * scale + 4):.1f}" '
+                f'height="{max(4.0, (hs[3] - hs[1]) * scale + 4):.1f}" fill="#EF4444" fill-opacity="0.22" stroke="#FF2E2E" stroke-width="2"/>'
+            )
+    for ov in p22_s.get("violations", ()):
+        bb_ov = ov.get("body_bbox_mil")
+        if bb_ov and len(bb_ov) == 4:
+            svg.append(
+                f'<rect x="{tx(bb_ov[0]) - 2:.1f}" y="{ty(bb_ov[3]) - 2:.1f}" width="{max(4.0, (bb_ov[2] - bb_ov[0]) * scale + 4):.1f}" '
+                f'height="{max(4.0, (bb_ov[3] - bb_ov[1]) * scale + 4):.1f}" fill="#EF4444" fill-opacity="0.18" stroke="#FF2E2E" stroke-width="2.4" stroke-dasharray="5,3"/>'
+            )
+    for vb in p23_s.get("body_warnings", ()):
+        vx_m, vy_m = float(vb["x"]), float(vb["y"])
+        svg.append(
+            f'<circle cx="{tx(vx_m):.1f}" cy="{ty(vy_m):.1f}" r="10" fill="none" stroke="#FF2E2E" stroke-width="2"/>'
+        )
 
     # Vias
     for v in pcb.vias:

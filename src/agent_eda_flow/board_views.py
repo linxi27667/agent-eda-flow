@@ -2321,3 +2321,228 @@ def measure_routing_quality(
         "engineering_readability": engineering_readability,
         "best_and_worst_excerpts": excerpts,
     }
+
+
+def render_dfm_overlay_view(
+    pcb: ParsedPcb,
+    out_base_path: Path | None = None,
+    *,
+    audit_report: Mapping[str, Any] | None = None,
+    crop_mil: tuple[float, float, float, float] | None = None,
+    layer_filter: int | None = None,
+    px_per_mm: float = 16.0,
+    formats: Sequence[str] = ("svg", "png"),
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Render a 2D DFM verification overlay showing rounded outline, L48 translucent body, L3/L4 silk white frames,
+    designator text bboxes, and vivid RED highlight boxes on body/silk collisions, overhangs & via-in-body findings.
+    """
+    from .pcb_metrics import component_body_bbox, component_silk_bbox, estimate_silk_text_bbox
+
+    if audit_report is None:
+        from .pcb_audit import audit_pcb_geometry
+
+        audit_report = audit_pcb_geometry(pcb)
+
+    sm = audit_report.get("summary") or {}
+    p21_s = sm.get("placement_dfm_p21") or {}
+    p22_s = sm.get("board_edge_overhang_p22") or {}
+    p23_s = sm.get("via_body_pad_dfm_p23") or {}
+
+    crop_box = _resolve_crop_mil(pcb, crop_mil, None)
+    cx1, cy1, cx2, cy2 = crop_box
+    px_per_mil = float(px_per_mm) * MIL_TO_MM
+    board_w_px = max(320, int(round((cx2 - cx1) * px_per_mil)))
+    board_h_px = max(240, int(round((cy2 - cy1) * px_per_mil)))
+    margin_px = 28
+    header_h_px = 38
+    total_w_px = board_w_px + margin_px * 2
+    total_h_px = board_h_px + margin_px * 2 + header_h_px
+
+    def _to_px(xm: float, ym: float) -> tuple[float, float]:
+        return (
+            margin_px + (xm - cx1) * px_per_mil,
+            margin_px + header_h_px + (cy2 - ym) * px_per_mil,
+        )
+
+    def _in_box(bb: tuple[float, float, float, float]) -> bool:
+        return not (bb[2] < cx1 or bb[0] > cx2 or bb[3] < cy1 or bb[1] > cy2)
+
+    red_refs: set[str] = set()
+    for hi in (
+        *(p21_s.get("body_collisions") or {}).get("items", ()),
+        *(p21_s.get("body_over_pad") or {}).get("items", ()),
+        *(p21_s.get("silk_courtyard_overlap") or {}).get("errors", ()),
+    ):
+        for r in hi.get("refs", ()):
+            red_refs.add(str(r))
+    amber_refs: set[str] = set()
+    for hi in (p21_s.get("silk_courtyard_overlap") or {}).get("warnings", ()):
+        for r in hi.get("refs", ()):
+            if str(r) not in red_refs:
+                amber_refs.add(str(r))
+    overhang_refs = {str(ov.get("ref")) for ov in p22_s.get("violations", ()) if ov.get("ref")}
+    via_warn_pts = [(float(v["x"]), float(v["y"])) for v in p23_s.get("body_warnings", ())]
+    via_err_pts = [(float(v["x"]), float(v["y"])) for v in p23_s.get("pad_errors", ())]
+
+    hdr = title or (
+        f"DFM 3-LAYER OVERLAY | {pcb.title} | "
+        f"BODY/SILK ERR={len(red_refs)} | OVERHANG={len(overhang_refs)} | VIA_BODY={len(via_warn_pts)}"
+    )
+    fmt_set = {f.lower() for f in formats}
+    svg_text: str | None = None
+    png_bytes: bytes | None = None
+
+    if "svg" in fmt_set:
+        parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w_px}" height="{total_h_px}" viewBox="0 0 {total_w_px} {total_h_px}">',
+            '<rect width="100%" height="100%" fill="#0b1219"/>',
+            f'<text x="{margin_px}" y="26" fill="#f1f5f9" font-family="Consolas, monospace" font-size="13" font-weight="bold">{_xml_escape(hdr)}</text>',
+        ]
+        if len(pcb.board_outline) >= 3:
+            ol_s = " ".join(f"{_to_px(px, py)[0]:.1f},{_to_px(px, py)[1]:.1f}" for px, py in pcb.board_outline)
+            parts.append(f'<polygon points="{ol_s}" fill="#102520" stroke="#34d399" stroke-width="2"/>')
+        for tr in pcb.tracks:
+            if layer_filter is not None and tr.layer_id != layer_filter:
+                continue
+            if not _in_box((min(tr.x1, tr.x2), min(tr.y1, tr.y2), max(tr.x1, tr.x2), max(tr.y1, tr.y2))):
+                continue
+            ax, ay = _to_px(tr.x1, tr.y1)
+            bx, by = _to_px(tr.x2, tr.y2)
+            tcol = "#991b1b" if tr.layer_id == 1 else ("#1d4ed8" if tr.layer_id == 2 else "#7e22ce")
+            parts.append(f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{bx:.1f}" y2="{by:.1f}" stroke="{tcol}" stroke-width="{max(0.8, tr.width * px_per_mil):.1f}" stroke-opacity="0.65"/>')
+        for des, comp in sorted(pcb.components.items()):
+            if layer_filter is not None and comp.layer_id != layer_filter:
+                continue
+            bd = component_body_bbox(comp)
+            sk = component_silk_bbox(comp)
+            if not _in_box((min(bd[0], sk[0]), min(bd[1], sk[1]), max(bd[2], sk[2]), max(bd[3], sk[3]))):
+                continue
+            bcol = "#f59e0b" if comp.layer_id == 1 else "#38bdf8"
+            bx0, by0 = _to_px(bd[0], bd[3])
+            bx1, by1 = _to_px(bd[2], bd[1])
+            parts.append(f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{max(2.0, bx1 - bx0):.1f}" height="{max(2.0, by1 - by0):.1f}" fill="{bcol}" fill-opacity="0.22" stroke="{bcol}" stroke-width="1"/>')
+            sx0, sy0 = _to_px(sk[0], sk[3])
+            sx1, sy1 = _to_px(sk[2], sk[1])
+            parts.append(f'<rect x="{sx0:.1f}" y="{sy0:.1f}" width="{max(2.0, sx1 - sx0):.1f}" height="{max(2.0, sy1 - sy0):.1f}" fill="none" stroke="#f8fafc" stroke-width="1" stroke-dasharray="3,2"/>')
+            for p in comp.pads:
+                px0, py0 = _to_px(p.x - 0.5 * p.width, p.y + 0.5 * p.height)
+                px1, py1 = _to_px(p.x + 0.5 * p.width, p.y - 0.5 * p.height)
+                pcol = "#fbbf24" if p.layer_id == 12 else ("#f87171" if p.layer_id == 1 else "#60a5fa")
+                parts.append(f'<rect x="{px0:.1f}" y="{py0:.1f}" width="{max(1.5, px1 - px0):.1f}" height="{max(1.5, py1 - py0):.1f}" fill="{pcol}" fill-opacity="0.88"/>')
+            if des in red_refs or des in overhang_refs:
+                parts.append(f'<rect x="{sx0 - 3:.1f}" y="{sy0 - 3:.1f}" width="{max(6.0, sx1 - sx0 + 6):.1f}" height="{max(6.0, sy1 - sy0 + 6):.1f}" fill="#ef4444" fill-opacity="0.18" stroke="#ff2e2e" stroke-width="2.4"/>')
+            elif des in amber_refs:
+                parts.append(f'<rect x="{sx0 - 2:.1f}" y="{sy0 - 2:.1f}" width="{max(5.0, sx1 - sx0 + 4):.1f}" height="{max(5.0, sy1 - sy0 + 4):.1f}" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="4,2"/>')
+            parts.append(f'<text x="{0.5 * (bx0 + bx1):.1f}" y="{0.5 * (by0 + by1) + 3:.1f}" text-anchor="middle" fill="#e2e8f0" font-family="Consolas, monospace" font-size="9">{_xml_escape(des)}</text>')
+        for v in pcb.vias:
+            if not _in_box((v.x - v.via_d, v.y - v.via_d, v.x + v.via_d, v.y + v.via_d)):
+                continue
+            vx, vy = _to_px(v.x, v.y)
+            ro = max(1.5, 0.5 * v.via_d * px_per_mil)
+            ri = max(0.7, 0.5 * v.hole_d * px_per_mil)
+            parts.append(f'<circle cx="{vx:.1f}" cy="{vy:.1f}" r="{ro:.1f}" fill="#eab308"/>')
+            parts.append(f'<circle cx="{vx:.1f}" cy="{vy:.1f}" r="{ri:.1f}" fill="#0b1219"/>')
+        for vx_m, vy_m in via_warn_pts + via_err_pts:
+            if _in_box((vx_m - 20, vy_m - 20, vx_m + 20, vy_m + 20)):
+                vx, vy = _to_px(vx_m, vy_m)
+                parts.append(f'<circle cx="{vx:.1f}" cy="{vy:.1f}" r="11" fill="none" stroke="#ff2e2e" stroke-width="2.2"/>')
+        parts.append("</svg>\n")
+        svg_text = "\n".join(parts)
+
+    if "png" in fmt_set:
+        from .pcb_ruler_render import _RgbCanvas
+
+        canvas = _RgbCanvas(total_w_px, total_h_px, (11, 18, 25))
+        canvas.draw_text(margin_px, 12, hdr[:96], (241, 245, 249), scale=2)
+        if len(pcb.board_outline) >= 3:
+            canvas.draw_polygon_outline(
+                [_to_px(px, py) for px, py in pcb.board_outline],
+                (52, 211, 153),
+                radius=1.3,
+                alpha=0.95,
+            )
+        for tr in pcb.tracks:
+            if layer_filter is not None and tr.layer_id != layer_filter:
+                continue
+            if not _in_box((min(tr.x1, tr.x2), min(tr.y1, tr.y2), max(tr.x1, tr.x2), max(tr.y1, tr.y2))):
+                continue
+            ax, ay = _to_px(tr.x1, tr.y1)
+            bx, by = _to_px(tr.x2, tr.y2)
+            tcol = (153, 27, 27) if tr.layer_id == 1 else ((30, 64, 175) if tr.layer_id == 2 else (126, 34, 206))
+            canvas.draw_line(ax, ay, bx, by, tcol, radius=max(0.6, 0.5 * tr.width * px_per_mil), alpha=0.6)
+        for des, comp in sorted(pcb.components.items()):
+            if layer_filter is not None and comp.layer_id != layer_filter:
+                continue
+            bd = component_body_bbox(comp)
+            sk = component_silk_bbox(comp)
+            if not _in_box((min(bd[0], sk[0]), min(bd[1], sk[1]), max(bd[2], sk[2]), max(bd[3], sk[3]))):
+                continue
+            bx0, by0 = _to_px(bd[0], bd[3])
+            bx1, by1 = _to_px(bd[2], bd[1])
+            b_rgb = (245, 158, 11) if comp.layer_id == 1 else (56, 189, 248)
+            canvas.fill_rect(int(bx0), int(by0), max(int(bx0) + 1, int(bx1)), max(int(by0) + 1, int(by1)), b_rgb, alpha=0.22)
+            canvas.stroke_rect(int(bx0), int(by0), int(bx1), int(by1), b_rgb, width=1, alpha=0.75)
+            sx0, sy0 = _to_px(sk[0], sk[3])
+            sx1, sy1 = _to_px(sk[2], sk[1])
+            canvas.draw_polygon_outline([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)], (241, 245, 249), radius=0.8, dashed=True, alpha=0.85)
+            for p in comp.pads:
+                px0, py0 = _to_px(p.x - 0.5 * p.width, p.y + 0.5 * p.height)
+                px1, py1 = _to_px(p.x + 0.5 * p.width, p.y - 0.5 * p.height)
+                p_rgb = (251, 191, 36) if p.layer_id == 12 else ((248, 113, 113) if p.layer_id == 1 else (96, 165, 250))
+                canvas.fill_rect(int(px0), int(py0), max(int(px0) + 1, int(px1)), max(int(py0) + 1, int(py1)), p_rgb, alpha=0.88)
+            if des in red_refs or des in overhang_refs:
+                canvas.fill_rect(int(sx0) - 3, int(sy0) - 3, int(sx1) + 3, int(sy1) + 3, (239, 68, 68), alpha=0.22)
+                canvas.stroke_rect(int(sx0) - 3, int(sy0) - 3, int(sx1) + 3, int(sy1) + 3, (255, 46, 46), width=3, alpha=0.98)
+            elif des in amber_refs:
+                canvas.stroke_rect(int(sx0) - 2, int(sy0) - 2, int(sx1) + 2, int(sy1) + 2, (245, 158, 11), width=2, alpha=0.95)
+            if max(sx1 - sx0, sy1 - sy0) >= 24.0:
+                canvas.draw_text(int(0.5 * (bx0 + bx1)) - len(des) * 3, int(0.5 * (by0 + by1)) - 3, des, (248, 250, 252), scale=1)
+        for st in pcb.silk_texts:
+            txt_s = st.text.strip()
+            if txt_s not in pcb.components or st.layer_id not in {3, 4}:
+                continue
+            if layer_filter is not None and ((layer_filter == 1 and st.layer_id != 3) or (layer_filter == 2 and st.layer_id != 4)):
+                continue
+            tb = estimate_silk_text_bbox(st.x, st.y, txt_s, float(st.font_size or 40.0), float(st.angle), str(getattr(st, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"), mirror=bool(st.mirror))
+            if not _in_box(tb):
+                continue
+            tx0, ty0 = _to_px(tb[0], tb[3])
+            tx1, ty1 = _to_px(tb[2], tb[1])
+            canvas.stroke_rect(int(tx0), int(ty0), int(tx1), int(ty1), (253, 224, 71) if st.layer_id == 3 else (103, 232, 249), width=1, alpha=0.72)
+        for v in pcb.vias:
+            if not _in_box((v.x - v.via_d, v.y - v.via_d, v.x + v.via_d, v.y + v.via_d)):
+                continue
+            vx, vy = _to_px(v.x, v.y)
+            canvas.fill_circle(vx, vy, max(1.4, 0.5 * v.via_d * px_per_mil), (234, 179, 8), alpha=0.9)
+            canvas.fill_circle(vx, vy, max(0.7, 0.5 * v.hole_d * px_per_mil), (11, 18, 25), alpha=1.0)
+        for vx_m, vy_m in via_warn_pts + via_err_pts:
+            if _in_box((vx_m - 20, vy_m - 20, vx_m + 20, vy_m + 20)):
+                vx, vy = _to_px(vx_m, vy_m)
+                canvas.stroke_circle(vx, vy, 10.0, (255, 46, 46), thickness=2.4, alpha=0.98)
+        png_bytes = canvas.to_png_bytes()
+
+    files: dict[str, str] = {}
+    if out_base_path is not None:
+        base = Path(out_base_path)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        if svg_text is not None:
+            sp = base.with_suffix(".svg")
+            sp.write_text(svg_text, encoding="utf-8")
+            files["svg"] = str(sp)
+        if png_bytes is not None:
+            pp = base.with_suffix(".png")
+            pp.write_bytes(png_bytes)
+            files["png"] = str(pp)
+
+    return {
+        "view_type": "dfm_overlay",
+        "width_px": total_w_px,
+        "height_px": total_h_px,
+        "red_refs": sorted(red_refs),
+        "amber_refs": sorted(amber_refs),
+        "overhang_refs": sorted(overhang_refs),
+        "via_warn_count": len(via_warn_pts),
+        "via_err_count": len(via_err_pts),
+        "files": files,
+    }

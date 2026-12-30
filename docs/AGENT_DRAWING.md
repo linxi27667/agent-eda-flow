@@ -102,9 +102,9 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
   - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
 - 重开比较目标记录、叠层与规则、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
 
-### 「七分布局、三分布线」IPC-7351 布局铁律（`P21` 硬门禁）
+### 「七分布局、三分布线」IPC-7351 布局铁律（`P21`–`P25` 门禁）
 
-布局质量直接决定可布通性、可焊性与返修性。进入布线前，**必须先过 `P21_PLACEMENT_DFM_CRAFTSMANSHIP` 与 `S4` 丝印防撞检查**，杜绝零间距砖墙堆积与安装孔压碎隐患：
+布局质量直接决定可布通性、可焊性与返修性。**当没有外壳/结构硬尺寸约束时，先按功能模块聚簇并累加真实 `L48`/`L3` 封装包络（含边缘连接器与安装孔禁布环），再确定合理板框尺寸**；摆件前先用 `signal` 或 `pcb-inspect --view components` 读取真实 `body_bbox_local_mil`、`silk_bbox_local_mil` 与四边相对原点偏移（`origin_to_edge_mil` / `edge_alignment`），算准齐边/沉板坐标。高质量无碎铜且缝合孔合理的外层/顶层铺铜完全值得鼓励（底座不设僵化的“禁外层铺铜”或空白率硬阻断；布局健康度画像仅为只读诊断指标）。进入布线前，**必须先过 `P21_PLACEMENT_DFM_CRAFTSMANSHIP`（含 `P22`/`P23` 物理门禁）与 `S4` 丝印检查**：
 
 1. **同面 SMD 异件净距 `>= 12 mil`**：同面任意两颗不同器件的焊盘/本体包络净距 `< 8.0 mil (0.20 mm)` 判 `error` 硬拦截（回流焊连锡、立碑、无法返修），`8.0–12.0 mil` 判 `warning`（豁免空心散热器框/机械定位件）。
 2. **去耦/阻容排距预留 `>= 28 mil` 过孔街道**：成排 0402/0603 阻容行间预留 `>= 28 mil`（至少 `>= 24 mil`，足够落一颗 `14/8 mil` 过孔 + 双侧阻焊坝），避免 `< 24 mil` 二维“焊盘死锁”（`passive_via_channel_pitch`）。

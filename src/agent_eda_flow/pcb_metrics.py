@@ -3341,14 +3341,423 @@ class MountingHoleGeom:
 
 def component_pad_bbox(comp: PcbComponent) -> tuple[float, float, float, float]:
     """Return exact copper pad bounding box `(x1, y1, x2, y2)` in mil, falling back to `comp.bbox` if padless."""
+    pb = getattr(comp, "pad_bbox", None)
     if not comp.pads:
-        return comp.bbox
+        return pb if (pb and pb != (0.0, 0.0, 0.0, 0.0)) else comp.bbox
     return (
         min(p.x - 0.5 * p.width for p in comp.pads),
         min(p.y - 0.5 * p.height for p in comp.pads),
         max(p.x + 0.5 * p.width for p in comp.pads),
         max(p.y + 0.5 * p.height for p in comp.pads),
     )
+
+
+def component_body_bbox(comp: PcbComponent) -> tuple[float, float, float, float]:
+    """Return physical body envelope `(x1, y1, x2, y2)` in mil (`L48 POLY+FILL` -> `L50` -> `pad_bbox` fallback)."""
+    bb = getattr(comp, "body_bbox", None)
+    if bb and bb != (0.0, 0.0, 0.0, 0.0):
+        return bb
+    return component_pad_bbox(comp)
+
+
+def component_silk_bbox(comp: PcbComponent) -> tuple[float, float, float, float]:
+    """Return footprint silkscreen/courtyard envelope `(x1, y1, x2, y2)` in mil (`L3/L4` -> `body_bbox` fallback)."""
+    sb = getattr(comp, "silk_bbox", None)
+    if sb and sb != (0.0, 0.0, 0.0, 0.0):
+        return sb
+    return component_body_bbox(comp)
+
+
+_ULTRA_FINE_PKG_RE = re.compile(r"(?:^|[RCFL_\-])(?:01005|0201)(?:\b|_)|DFN[-_]?1006|SOD[-_]?882|SOD[-_]?723", re.IGNORECASE)
+_COMPACT_PKG_RE = re.compile(r"(?:^|[RCFL_\-])(?:0402|0603|0805)(?:\b|_)|SOT[-_]?(?:23|323|363|523)|SOD[-_]?(?:323|523)", re.IGNORECASE)
+
+
+def classify_package_tier(comp: PcbComponent) -> str:
+    """Classify component package tier for physically calibrated SMD pad clearance checks."""
+    fp = (comp.footprint_name or "").strip()
+    if fp and _ULTRA_FINE_PKG_RE.search(fp):
+        return "ultra_fine"
+    if fp and _COMPACT_PKG_RE.search(fp):
+        return "compact"
+    pb = component_pad_bbox(comp)
+    max_span = max(pb[2] - pb[0], pb[3] - pb[1])
+    if len(comp.pads) == 2 and max_span <= 42.0:
+        return "ultra_fine"
+    if len(comp.pads) <= 3 and max_span <= 110.0:
+        return "compact"
+    return "standard"
+
+
+def tiered_pad_clearance_limits(c1: PcbComponent, c2: PcbComponent) -> tuple[float, float]:
+    """Return `(error_mil, warn_mil)` pad-to-pad spacing thresholds tiered by package pair size."""
+    t1, t2 = classify_package_tier(c1), classify_package_tier(c2)
+    if t1 == "ultra_fine" and t2 == "ultra_fine":
+        return (4.0, 6.0)
+    if t1 in {"ultra_fine", "compact"} and t2 in {"ultra_fine", "compact"}:
+        return (6.5, 10.5)
+    return (8.0, 12.0)
+
+
+def compute_edge_alignment_offsets(comp: PcbComponent) -> dict[str, Any]:
+    """Return exact four-side offsets from component origin `(x, y)` to body/silk/pad edges (for board-edge alignment)."""
+    bb = component_body_bbox(comp)
+    sb = component_silk_bbox(comp)
+    pb = component_pad_bbox(comp)
+
+    def _offsets(box: tuple[float, float, float, float], ox: float, oy: float) -> dict[str, float]:
+        return {
+            "left_mil": round(ox - box[0], 3),
+            "right_mil": round(box[2] - ox, 3),
+            "bottom_mil": round(oy - box[1], 3),
+            "top_mil": round(box[3] - oy, 3),
+        }
+
+    return {
+        "origin_world_mil": [round(comp.x, 3), round(comp.y, 3)],
+        "layer_id": int(comp.layer_id),
+        "angle_deg": round(float(comp.angle), 2),
+        "body_bbox_mil": [round(v, 3) for v in bb],
+        "silk_bbox_mil": [round(v, 3) for v in sb],
+        "pad_bbox_mil": [round(v, 3) for v in pb],
+        "origin_to_body_edge_world_mil": _offsets(bb, comp.x, comp.y),
+        "origin_to_silk_edge_world_mil": _offsets(sb, comp.x, comp.y),
+        "origin_to_pad_edge_world_mil": _offsets(pb, comp.x, comp.y),
+    }
+
+
+def component_local_envelope_info(comp: PcbComponent) -> dict[str, Any]:
+    """Return real local-frame `body_bbox_local` / `silk_bbox_local` / `pad_bbox_local` & origin-to-edge distances."""
+    bl = getattr(comp, "body_bbox_local", None)
+    sl = getattr(comp, "silk_bbox_local", None)
+    pl = getattr(comp, "pad_bbox_local", None)
+    if not bl or bl == (0.0, 0.0, 0.0, 0.0):
+        wb = component_body_bbox(comp)
+        bl = (wb[0] - comp.x, wb[1] - comp.y, wb[2] - comp.x, wb[3] - comp.y)
+    if not sl or sl == (0.0, 0.0, 0.0, 0.0):
+        ws = component_silk_bbox(comp)
+        sl = (ws[0] - comp.x, ws[1] - comp.y, ws[2] - comp.x, ws[3] - comp.y)
+    if not pl or pl == (0.0, 0.0, 0.0, 0.0):
+        wp = component_pad_bbox(comp)
+        pl = (wp[0] - comp.x, wp[1] - comp.y, wp[2] - comp.x, wp[3] - comp.y)
+    return {
+        "pad_bbox_local_mil": [round(v, 3) for v in pl],
+        "body_bbox_local_mil": [round(v, 3) for v in bl],
+        "silk_bbox_local_mil": [round(v, 3) for v in sl],
+        "body_size_mil": [round(bl[2] - bl[0], 2), round(bl[3] - bl[1], 2)],
+        "silk_size_mil": [round(sl[2] - sl[0], 2), round(sl[3] - sl[1], 2)],
+        "origin_to_body_edge_mil": {
+            "left": round(-bl[0], 3),
+            "right": round(bl[2], 3),
+            "bottom": round(-bl[1], 3),
+            "top": round(bl[3], 3),
+        },
+        "origin_to_silk_edge_mil": {
+            "left": round(-sl[0], 3),
+            "right": round(sl[2], 3),
+            "bottom": round(-sl[1], 3),
+            "top": round(sl[3], 3),
+        },
+        "body_source": str(getattr(comp, "body_source", "pad")),
+        "silk_source": str(getattr(comp, "silk_source", "pad")),
+    }
+
+
+def _point_in_poly_ray(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        if (ay > py) != (by > py) and px < (bx - ax) * (py - ay) / (by - ay) + ax:
+            inside = not inside
+    return inside
+
+
+def compute_layout_health_profile(pcb: ParsedPcb) -> dict[str, Any]:
+    """Read-only physical layout health diagnostic profile (NEVER a hard blank-ratio or density blocker!).
+
+    Reports objective physical quantities so Agents and human reviewers can judge layout compactness
+    and critical loop quality without imposing rigid empty-area or pour prohibitions:
+      1. `body_area_coverage_pct` (top, bottom, combined summed body envelope / board area);
+      2. `largest_contiguous_empty_pct` (coarse occupancy grid BFS largest contiguous open zone);
+      3. `decoupling_cap_to_pwr_pin_mil` (median / p90 / max / worst pair);
+      4. `buck_hot_loop_perimeter_mil` (CIN-IC-SW-L-COUT bounding loop estimate per detected Buck);
+      5. `esd_to_connector_pad_mil` (distance from ESD/TVS diodes to shared connector signal pins);
+      6. `long_isolated_track_pct` (share of signal track length > 300 mil with no neighbor within 40 mil).
+    """
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw = max(1.0, bx2 - bx1)
+    bh = max(1.0, by2 - by1)
+    poly = pcb.board_outline
+    if len(poly) >= 3:
+        n_p = len(poly)
+        board_area = abs(
+            sum(poly[i][0] * poly[(i + 1) % n_p][1] - poly[(i + 1) % n_p][0] * poly[i][1] for i in range(n_p))
+        ) * 0.5
+        if board_area < 1.0:
+            board_area = bw * bh
+    else:
+        board_area = bw * bh
+
+    top_body_area = 0.0
+    bot_body_area = 0.0
+    valid_comps: list[tuple[str, PcbComponent, tuple[float, float, float, float]]] = []
+    for des, comp in sorted(pcb.components.items()):
+        if not comp.pads or is_exempt_structural_component(comp):
+            continue
+        bb = component_body_bbox(comp)
+        valid_comps.append((des, comp, bb))
+        area_c = max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
+        if comp.layer_id == 1:
+            top_body_area += area_c
+        elif comp.layer_id == 2:
+            bot_body_area += area_c
+
+    # Coarse grid (~50 mil cells, capped at 96x96) for largest contiguous empty region (both sides combined)
+    nx = max(8, min(96, int(round(bw / 50.0))))
+    ny = max(8, min(96, int(round(bh / 50.0))))
+    dx_c, dy_c = bw / nx, bh / ny
+    in_board = [[True] * nx for _ in range(ny)]
+    occ = [[False] * nx for _ in range(ny)]
+    total_board_cells = 0
+    for iy in range(ny):
+        cy_m = by1 + (iy + 0.5) * dy_c
+        for ix in range(nx):
+            cx_m = bx1 + (ix + 0.5) * dx_c
+            if len(poly) >= 3:
+                inside = _point_in_poly_ray(cx_m, cy_m, poly)
+            else:
+                inside = True
+            in_board[iy][ix] = inside
+            if inside:
+                total_board_cells += 1
+    for _des, comp, bb in valid_comps:
+        sb = component_silk_bbox(comp)
+        ex1, ey1, ex2, ey2 = min(bb[0], sb[0]), min(bb[1], sb[1]), max(bb[2], sb[2]), max(bb[3], sb[3])
+        gx0 = max(0, int(math.floor((ex1 - bx1) / dx_c)))
+        gx1 = min(nx - 1, int(math.floor((ex2 - bx1) / dx_c)))
+        gy0 = max(0, int(math.floor((ey1 - by1) / dy_c)))
+        gy1 = min(ny - 1, int(math.floor((ey2 - by1) / dy_c)))
+        for iy in range(gy0, gy1 + 1):
+            for ix in range(gx0, gx1 + 1):
+                occ[iy][ix] = True
+
+    visited = [[False] * nx for _ in range(ny)]
+    max_empty_cells = 0
+    for iy in range(ny):
+        for ix in range(nx):
+            if visited[iy][ix] or not in_board[iy][ix] or occ[iy][ix]:
+                continue
+            stack = [(ix, iy)]
+            visited[iy][ix] = True
+            cnt = 0
+            while stack:
+                cx_i, cy_i = stack.pop()
+                cnt += 1
+                for ox_i, oy_i in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx_i, ny_i = cx_i + ox_i, cy_i + oy_i
+                    if 0 <= nx_i < nx and 0 <= ny_i < ny and not visited[ny_i][nx_i]:
+                        if in_board[ny_i][nx_i] and not occ[ny_i][nx_i]:
+                            visited[ny_i][nx_i] = True
+                            stack.append((nx_i, ny_i))
+            if cnt > max_empty_cells:
+                max_empty_cells = cnt
+    largest_empty_pct = round(100.0 * max_empty_cells / max(1, total_board_cells), 2)
+
+    # Decoupling cap -> IC power pin distance
+    decap_dists: list[tuple[float, str]] = []
+    decap_pads: list[tuple[str, PcbPad]] = []
+    for des, comp, _bb in valid_comps:
+        if re.match(r"^C\d+$", des, re.I) and len(comp.pads) == 2:
+            n0, n1 = (comp.pads[0].net or "").upper(), (comp.pads[1].net or "").upper()
+            if GND_NET_RE.match(n0) and POWER_RAIL_RE.match(n1) and not GND_NET_RE.match(n1):
+                decap_pads.append((des, comp.pads[1]))
+            elif GND_NET_RE.match(n1) and POWER_RAIL_RE.match(n0) and not GND_NET_RE.match(n0):
+                decap_pads.append((des, comp.pads[0]))
+    if decap_pads:
+        for des, comp, _bb in valid_comps:
+            if not re.match(r"^U\d+$", des, re.I):
+                continue
+            for p in comp.pads:
+                pu = (p.net or "").upper()
+                if not pu or GND_NET_RE.match(pu) or not POWER_RAIL_RE.match(pu):
+                    continue
+                same_rail = [(cd, cp) for cd, cp in decap_pads if (cp.net or "").upper() == pu]
+                if not same_rail:
+                    continue
+                best_d, best_cd = min((math.hypot(p.x - cp.x, p.y - cp.y), cd) for cd, cp in same_rail)
+                decap_dists.append((best_d, f"{des}.{p.num}({p.net})->{best_cd}"))
+    decap_dists.sort(key=lambda kv: kv[0])
+
+    def _pctile(vals: list[float], q: float) -> float | None:
+        if not vals:
+            return None
+        pos = (len(vals) - 1) * q
+        lo = int(math.floor(pos))
+        hi = min(len(vals) - 1, lo + 1)
+        return round(vals[lo] + (vals[hi] - vals[lo]) * (pos - lo), 2)
+
+    dvals = [d for d, _ in decap_dists]
+
+    # Buck switching loop perimeter estimate (real power inductor SW node only, excluding FB* & RF match)
+    buck_loops: list[dict[str, Any]] = []
+    sw_ind_re = re.compile(r"(?:^|_)(?:SW|LX|PH)(?:$|_|\d)|BUCK.*SW|SW_?\d*$", re.I)
+    rf_net_re = re.compile(r"(?:^|_)(?:RF|ANT|WIFI|BLE|BT|2G4)(?:$|_|\d)", re.I)
+    for des, comp, _bb in valid_comps:
+        if not re.match(r"^L\d+$", des, re.I) or len(comp.pads) != 2:
+            continue
+        p0, p1 = comp.pads[0], comp.pads[1]
+        n0, n1 = (p0.net or "").strip(), (p1.net or "").strip()
+        if rf_net_re.search(n0) or rf_net_re.search(n1):
+            continue
+        val_s = f"{comp.value} {comp.mpn}".upper()
+        if re.search(r"\b\d+(?:\.\d+)?\s*NH\b", val_s):
+            continue
+        sw_net = n0 if sw_ind_re.search(n0) else (n1 if sw_ind_re.search(n1) else "")
+        out_net = n1 if sw_net == n0 else n0
+        if not sw_net or not out_net:
+            continue
+        sw_ic = next(
+            (
+                (ud, uc, up)
+                for ud, uc, _ubb in valid_comps
+                if re.match(r"^U\d+$", ud, re.I)
+                for up in uc.pads
+                if up.net == sw_net
+            ),
+            None,
+        )
+        if sw_ic is None:
+            continue
+        ud, uc, up = sw_ic
+        # Find nearest output cap on out_net and input cap on IC VIN/VBUS/5V/24V/VSYS pins
+        pts_loop: list[tuple[float, float]] = [(up.x, up.y), (p0.x, p0.y), (p1.x, p1.y)]
+        cout_cands = [
+            (math.hypot(cc.x - comp.x, cc.y - comp.y), cc.x, cc.y)
+            for cd, cc, _cb in valid_comps
+            if re.match(r"^C\d+$", cd, re.I) and any(cp.net == out_net for cp in cc.pads)
+        ]
+        if cout_cands:
+            cout_cands.sort(key=lambda t: t[0])
+            pts_loop.append((cout_cands[0][1], cout_cands[0][2]))
+        vin_nets = {
+            vp.net
+            for vp in uc.pads
+            if vp.net and vp.net != sw_net and vp.net != out_net and not GND_NET_RE.match(vp.net.upper()) and POWER_RAIL_RE.match(vp.net.upper())
+        }
+        cin_cands = [
+            (math.hypot(cc.x - uc.x, cc.y - uc.y), cc.x, cc.y)
+            for cd, cc, _cb in valid_comps
+            if re.match(r"^C\d+$", cd, re.I) and any(cp.net in vin_nets for cp in cc.pads)
+        ]
+        if cin_cands:
+            cin_cands.sort(key=lambda t: t[0])
+            pts_loop.append((cin_cands[0][1], cin_cands[0][2]))
+        xs_l = [pt[0] for pt in pts_loop]
+        ys_l = [pt[1] for pt in pts_loop]
+        perim = 2.0 * ((max(xs_l) - min(xs_l)) + (max(ys_l) - min(ys_l)))
+        buck_loops.append(
+            {
+                "ic": ud,
+                "inductor": des,
+                "sw_net": sw_net,
+                "out_net": out_net,
+                "bbox_perimeter_mil": round(perim, 1),
+                "bbox_perimeter_mm": round(perim * MIL_TO_MM, 2),
+            }
+        )
+
+    # ESD / TVS distance to connector pads sharing the same non-power/non-GND net
+    esd_re = re.compile(r"(?:TVS|ESD|PESD|USBLC|SMF|SMBJ|PRTR|SRV05|LESD|D\d+.*ESD)", re.I)
+    conn_re = re.compile(r"^(?:J|CN|CON|P|USB|RJ|HDMI|CARD|FPC)\d", re.I)
+    conn_pads_by_net: dict[str, list[tuple[str, PcbPad]]] = {}
+    for des, comp, _bb in valid_comps:
+        if not conn_re.match(des):
+            continue
+        for p in comp.pads:
+            pn = (p.net or "").strip()
+            if pn and not GND_NET_RE.match(pn.upper()) and not NC_NET_RE.match(pn.upper()):
+                conn_pads_by_net.setdefault(pn, []).append((des, p))
+    esd_dists: list[tuple[float, str]] = []
+    for des, comp, _bb in valid_comps:
+        meta_e = f"{des} {comp.mpn} {comp.value}"
+        if not (re.match(r"^(?:TVS|ESD|D)\d+$", des, re.I) and esd_re.search(meta_e)):
+            continue
+        for p in comp.pads:
+            pn = (p.net or "").strip()
+            if pn in conn_pads_by_net:
+                best_e, best_j = min((math.hypot(p.x - cp.x, p.y - cp.y), jd) for jd, cp in conn_pads_by_net[pn])
+                esd_dists.append((best_e, f"{des}.{p.num}({pn})->{best_j}"))
+    esd_dists.sort(key=lambda kv: kv[0])
+    evals = [d for d, _ in esd_dists]
+
+    # Long isolated signal track fraction (> 300 mil net length with zero parallel foreign segment within 40 mil)
+    sig_len_total = 0.0
+    sig_len_isolated = 0.0
+    sig_tracks_by_layer: dict[int, list[Any]] = {}
+    len_by_sig_net: dict[str, float] = {}
+    for t in pcb.tracks:
+        nu = (t.net or "").upper()
+        if not nu or GND_NET_RE.match(nu) or POWER_RAIL_RE.match(nu):
+            continue
+        seg_l = math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+        len_by_sig_net[t.net] = len_by_sig_net.get(t.net, 0.0) + seg_l
+        sig_tracks_by_layer.setdefault(int(t.layer_id), []).append(t)
+    for _lid, tlist in sig_tracks_by_layer.items():
+        if len(tlist) > 2500:
+            # Cap quadratic proximity scan on ultra-large SoC boards; report explicit metric below
+            sig_len_total = -1.0
+            break
+        for i, t in enumerate(tlist):
+            if len_by_sig_net.get(t.net, 0.0) < 300.0:
+                continue
+            seg_l = math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+            sig_len_total += seg_l
+            mx, my = 0.5 * (t.x1 + t.x2), 0.5 * (t.y1 + t.y2)
+            has_nbr = False
+            for j, ot in enumerate(tlist):
+                if i == j or ot.net == t.net:
+                    continue
+                if max(ot.x1, ot.x2) + 40.0 < mx or min(ot.x1, ot.x2) - 40.0 > mx:
+                    continue
+                if max(ot.y1, ot.y2) + 40.0 < my or min(ot.y1, ot.y2) - 40.0 > my:
+                    continue
+                if _seg_to_point_dist(ot.x1, ot.y1, ot.x2, ot.y2, mx, my) <= 40.0:
+                    has_nbr = True
+                    break
+            if not has_nbr:
+                sig_len_isolated += seg_l
+
+    return {
+        "diagnostic_only": True,
+        "note": "Read-only physical layout health profile — never a hard blank-ratio or density blocker.",
+        "board_area_mm2": round(board_area * (MIL_TO_MM ** 2), 2),
+        "body_area_coverage_pct": {
+            "top_pct": round(100.0 * top_body_area / board_area, 2),
+            "bottom_pct": round(100.0 * bot_body_area / board_area, 2),
+            "total_pct": round(100.0 * (top_body_area + bot_body_area) / board_area, 2),
+        },
+        "largest_contiguous_empty_pct": largest_empty_pct,
+        "decoupling_cap_to_pwr_pin_mil": {
+            "pairs_checked": len(dvals),
+            "median_mil": _pctile(dvals, 0.5),
+            "p90_mil": _pctile(dvals, 0.9),
+            "max_mil": round(dvals[-1], 2) if dvals else None,
+            "worst_pair": decap_dists[-1][1] if decap_dists else None,
+        },
+        "buck_hot_loop_perimeter_mil": buck_loops if buck_loops else "UNMEASURED_NO_BUCK",
+        "esd_to_connector_pad_mil": {
+            "pairs_checked": len(evals),
+            "median_mil": _pctile(evals, 0.5),
+            "max_mil": round(evals[-1], 2) if evals else None,
+            "worst_pair": esd_dists[-1][1] if esd_dists else None,
+        },
+        "long_isolated_track_pct": (
+            "UNMEASURED_LARGE_LAYER"
+            if sig_len_total < 0.0
+            else (round(100.0 * sig_len_isolated / sig_len_total, 2) if sig_len_total > 0.0 else 0.0)
+        ),
+    }
 
 
 def is_exempt_structural_component(comp: PcbComponent) -> bool:
@@ -3615,9 +4024,15 @@ __all__ = [
     "audit_pcb_routing_aesthetics",
     "audit_pcb_timing_and_diff_pairs",
     "audit_slot_clearances",
+    "classify_package_tier",
     "collect_pcb_slot_holes",
+    "component_body_bbox",
+    "component_local_envelope_info",
     "component_pad_bbox",
+    "component_silk_bbox",
     "compute_diff_pair_coupling_metrics",
+    "compute_edge_alignment_offsets",
+    "compute_layout_health_profile",
     "compute_path_propagation_delay_ps",
     "describe_pcb_geometry",
     "detect_bga_arrays",
@@ -3635,5 +4050,6 @@ __all__ = [
     "seg_to_pad_edge_dist",
     "select_primary_4l_power_net",
     "synthesize_emc_keepouts_and_slots",
+    "tiered_pad_clearance_limits",
     "verify_candidate_copper_connectivity",
 ]

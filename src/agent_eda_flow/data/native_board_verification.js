@@ -165,4 +165,106 @@ if (action === 'export-fab') {
     };
 }
 
+if (action === 'capture-3d') {
+    const waitMs = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const encodeBlob = async (blob) => {
+        if (!blob || !blob.size) return null;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = '';
+        for (let idx = 0; idx < bytes.length; idx += 8192) {
+            binary += String.fromCharCode(...bytes.subarray(idx, idx + 8192));
+        }
+        return { size: blob.size, mime: blob.type || 'image/png', base64: btoa(binary) };
+    };
+    const requestedViews = Array.isArray(__args.views) && __args.views.length ? __args.views : ['top', 'bottom', 'iso'];
+    const canOpen3d = Boolean(eda.dmt_EditorControl && typeof eda.dmt_EditorControl.openPcb3DPreview === 'function');
+    const canGetImg = Boolean(eda.dmt_EditorControl && typeof eda.dmt_EditorControl.getCurrentRenderedAreaImage === 'function');
+    if (!canOpen3d || !canGetImg) {
+        return {
+            passed: false,
+            status: '3D_UNVERIFIED',
+            reason: 'Current EasyEDA Pro runtime lacks openPcb3DPreview or getCurrentRenderedAreaImage API.',
+            views: {},
+        };
+    }
+    let origTab = null;
+    let previewTab = null;
+    try {
+        try {
+            const active = await eda.dmt_EditorControl.getSplitScreenTabs?.();
+            origTab = active?.[0]?.tabId || null;
+        } catch (_e) { origTab = null; }
+        previewTab = await eda.dmt_EditorControl.openPcb3DPreview();
+        if (!previewTab) {
+            return {
+                passed: false,
+                status: '3D_UNVERIFIED',
+                reason: 'openPcb3DPreview returned undefined (likely headless or locked GUI session).',
+                views: {},
+            };
+        }
+        if (typeof eda.dmt_EditorControl.waitForDocumentReady === 'function') {
+            try { await eda.dmt_EditorControl.waitForDocumentReady(previewTab); } catch (_e) { /* settle below */ }
+        }
+        await waitMs(Number(__args.settleMs) || 2500);
+        const canCam = Boolean(eda.pcb_3DPreview && typeof eda.pcb_3DPreview.setCamera === 'function');
+        const engineInfo = canCam && typeof eda.pcb_3DPreview.getEngineInfo === 'function'
+            ? await eda.pcb_3DPreview.getEngineInfo().catch(() => null)
+            : null;
+        const baseCam = canCam && typeof eda.pcb_3DPreview.getCamera === 'function'
+            ? await eda.pcb_3DPreview.getCamera().catch(() => null)
+            : null;
+        const dist = Math.max(80, Number(__args.cameraDist) || 220);
+        const tgt = (baseCam && baseCam.target) || { x: 0, y: 0, z: 0 };
+        const poses = {
+            top: { position: { x: tgt.x, y: tgt.y, z: tgt.z + dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, isOrth: true },
+            bottom: { position: { x: tgt.x, y: tgt.y, z: tgt.z - dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, isOrth: true },
+            iso: { position: { x: tgt.x + dist * 0.65, y: tgt.y - dist * 0.65, z: tgt.z + dist * 0.72 }, target: tgt, up: { x: 0, y: 0, z: 1 }, isOrth: false },
+        };
+        const outViews = {};
+        if (!canCam) {
+            return {
+                passed: false,
+                status: '3D_UNVERIFIED',
+                reason: 'eda.pcb_3DPreview.setCamera unavailable; cannot deterministically capture top/bottom/iso 3D views.',
+                engine: engineInfo,
+                views: {},
+            };
+        }
+        for (const vname of requestedViews) {
+            const pose = poses[vname];
+            if (!pose) continue;
+            try {
+                await eda.pcb_3DPreview.setCamera(pose);
+                await waitMs(Number(__args.poseSettleMs) || 800);
+                const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(previewTab);
+                const enc = await encodeBlob(img);
+                outViews[vname] = enc || { error: 'empty image blob' };
+            } catch (err) {
+                outViews[vname] = { error: String((err && err.message) || err) };
+            }
+        }
+        const okViews = Object.entries(outViews).filter(([, v]) => v && v.base64).map(([k]) => k);
+        const verified = okViews.includes('top') && okViews.includes('bottom');
+        return {
+            passed: verified,
+            status: verified ? 'VERIFIED' : '3D_UNVERIFIED',
+            reason: verified ? null : `Incomplete 3D capture (${okViews.join(',') || 'none'})`,
+            engine: engineInfo,
+            views: outViews,
+        };
+    } catch (err) {
+        return {
+            passed: false,
+            status: '3D_UNVERIFIED',
+            reason: String((err && err.message) || err),
+            views: {},
+        };
+    } finally {
+        if (origTab && typeof eda.dmt_EditorControl.activateDocument === 'function') {
+            try { await eda.dmt_EditorControl.activateDocument(origTab); } catch (_e) {}
+        }
+    }
+}
+
 return { passed: false, error: 'Unknown native board verification action.' };

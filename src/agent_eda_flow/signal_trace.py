@@ -209,6 +209,9 @@ def _project(path: Path) -> _Circuit:
         if not c.warnings:
             c.board_names = _board_aliases(c.nets, c.pcb)
         for ref, comp in c.pcb.components.items():
+            from .pcb_metrics import component_local_envelope_info
+
+            env_info = component_local_envelope_info(comp)
             c.parts.setdefault(
                 ref,
                 {
@@ -219,6 +222,7 @@ def _project(path: Path) -> _Circuit:
                     "assembly": UNKNOWN,
                 },
             )
+            c.parts[ref].update(env_info)
             if not comp.add_into_bom:
                 c.parts[ref]["assembly"] = "EXCLUDED_BOM"
             for pad in comp.pads:

@@ -1747,7 +1747,34 @@ def inspect_pcb_spatial(
             }
         return out
 
+    if v == "health":
+        from .pcb_metrics import compute_layout_health_profile
+
+        return {"view": "health", "board_mm": [bw_mm, bh_mm], **compute_layout_health_profile(pcb)}
+
+    if v == "dfm":
+        from .board_views import render_dfm_overlay_view
+        from .pcb_audit import audit_pcb_geometry
+
+        rep = audit_pcb_geometry(pcb)
+        out_dfm: dict[str, Any] = {
+            "view": "dfm",
+            "board_mm": [bw_mm, bh_mm],
+            "passed": rep["passed"],
+            "p21": rep["summary"].get("placement_dfm_p21"),
+            "p22": rep["summary"].get("board_edge_overhang_p22"),
+            "p23": rep["summary"].get("via_body_pad_dfm_p23"),
+            "power_and_advisories": rep["summary"].get("power_and_advisories"),
+            "layout_health_profile": rep["summary"].get("layout_health_profile"),
+        }
+        if svg_out is not None:
+            ov = render_dfm_overlay_view(pcb, Path(svg_out).with_suffix(""), audit_report=rep, formats=("svg", "png"))
+            out_dfm["overlay"] = ov
+        return out_dfm
+
     if v == "components":
+        from .pcb_metrics import component_local_envelope_info, compute_edge_alignment_offsets
+
         sf = (side_filter or "").strip().lower()
         comps_out = []
         for des, comp in sorted(pcb.components.items()):
@@ -1755,6 +1782,8 @@ def inspect_pcb_spatial(
             if sf and sf not in {side, str(comp.layer_id)}:
                 continue
             cx1, cy1, cx2, cy2 = comp.bbox
+            env = component_local_envelope_info(comp)
+            ealign = compute_edge_alignment_offsets(comp)
             comps_out.append(
                 {
                     "ref": des,
@@ -1768,6 +1797,8 @@ def inspect_pcb_spatial(
                     "mpn": comp.mpn,
                     "footprint": comp.footprint_name,
                     "pad_count": len(comp.pads),
+                    **env,
+                    "edge_alignment": ealign,
                 }
             )
         return {
@@ -1877,11 +1908,13 @@ def inspect_pcb_spatial(
 
     # Default: concise executive X-ray summary
     from .master_rules import score_master_taishan_aesthetics
+    from .pcb_metrics import compute_layout_health_profile
 
     trk_by_layer = dict(collections.Counter(t.layer_id for t in pcb.tracks))
     isl = analyze_poured_islands_and_stitching(pcb)
     sp = plan_split_power_planes(pcb)
     mt_score = score_master_taishan_aesthetics(pcb)
+    health = compute_layout_health_profile(pcb)
     return {
         "view": "summary",
         "pcb_title": pcb.title,
@@ -1905,6 +1938,7 @@ def inspect_pcb_spatial(
             "dead_islands_total": isl["dead_islands_total"],
             "unstitched_islands_total": isl["unstitched_islands_total"],
         },
+        "layout_health_profile": health,
         "power_plane_split_opportunity": {
             "power_layer_id": sp.get("power_layer_id"),
             "power_layer_ids": sp.get("power_layer_ids", []),

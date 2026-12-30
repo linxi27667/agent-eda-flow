@@ -1060,6 +1060,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 nab["origin"] = pupd.silk_origin or "CENTER_MIDDLE"
                 if pupd.silk_mirror is not None:
                     nab["mirror"] = bool(pupd.silk_mirror)
+                else:
+                    nab["mirror"] = int(pupd.layer_id) == 2
                 if pupd.silk_visible is not None:
                     nab["valueVisible"] = bool(pupd.silk_visible)
                     if "showValue" in nab:
@@ -1068,6 +1070,14 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     fs = round(float(pupd.silk_font_size), 1)
                     nab["fontSize"] = fs
                     nab["strokeWidth"] = round(max(4.0, min(8.0, fs * 0.14)), 1)
+                rec_by_id[akey] = (t1, rt1, rid1, nab)
+            elif ckey and ckey in rec_by_id and int(pupd.layer_id) != int(cbody.get("layerId") or 1):
+                # Flipping a component top<->bottom without explicit silk coords must still keep
+                # its Designator silkscreen on the matching board side with correct bottom mirroring.
+                t1, rt1, rid1, abody = rec_by_id[akey]
+                nab = dict(abody)
+                nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
+                nab["mirror"] = int(pupd.layer_id) == 2
                 rec_by_id[akey] = (t1, rt1, rid1, nab)
 
     # Clear existing unlocked copper/regions/pours (plus idempotent auto-generated EMC keepouts/slots) when requested

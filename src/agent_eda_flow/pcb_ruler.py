@@ -834,6 +834,8 @@ class _BoardObstacleIndex:
         self.slot_holes: list[SlotHoleGeom] = collect_pcb_slot_holes(pcb)
         self.mounting_holes: list[MountingHoleGeom] = detect_pcb_mounting_holes(pcb)
         self.comp_bboxes_by_side: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
+        self.comp_body_bboxes_by_side: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
+        self.comp_silk_bboxes_by_side: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
         self.silks_by_layer: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {3: [], 4: []}
         self.outline_pts: list[tuple[float, float]] = list(pcb.board_outline) if len(pcb.board_outline) >= 3 else []
         self.outline_edges: list[tuple[float, float, float, float]] = (
@@ -850,9 +852,13 @@ class _BoardObstacleIndex:
             else []
         )
 
+        from .pcb_metrics import component_body_bbox, component_silk_bbox
+
         for des, comp in pcb.components.items():
             if comp.layer_id in {1, 2} and not is_exempt_structural_component(comp):
                 self.comp_bboxes_by_side[comp.layer_id].append((des, component_pad_bbox(comp)))
+                self.comp_body_bboxes_by_side[comp.layer_id].append((des, component_body_bbox(comp)))
+                self.comp_silk_bboxes_by_side[comp.layer_id].append((des, component_silk_bbox(comp)))
             for p in comp.pads:
                 hw, hh = 0.5 * p.width, 0.5 * p.height
                 for cell in self._cells(p.x - hw, p.y - hh, p.x + hw, p.y + hh):
@@ -1374,7 +1380,7 @@ class _BoardObstacleIndex:
         cx, cy = 0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])
         out: list[dict[str, Any]] = []
 
-        # 1. Existing non-exempt same-side components (>= clearance_mil IPC-7351)
+        # 1. Existing non-exempt same-side components (3-layer check: body/pad clearance + silk courtyard 2 mil gap without +12 mil inflation!)
         for odes, obb in self.comp_bboxes_by_side.get(lid, ()):
             if odes in ign:
                 continue
@@ -1396,6 +1402,40 @@ class _BoardObstacleIndex:
                         "gap_mil": round(gap, 3),
                         "required_mil": round(clr, 3),
                         "at_mil": [round(0.5 * (obb[0] + obb[2]), 2), round(0.5 * (obb[1] + obb[3]), 2)],
+                    }
+                )
+        already_hit_refs = {h["obstacle"] for h in out if h["kind"] == "component_clearance"}
+        for odes, obb in self.comp_body_bboxes_by_side.get(lid, ()):
+            if odes in ign or odes in already_hit_refs:
+                continue
+            gap_b = self._rect_signed_gap(bbox, obb)
+            if gap_b < 0.0 - 0.05:
+                out.append(
+                    {
+                        "kind": "component_body_collision",
+                        "ref": ref,
+                        "layer_id": lid,
+                        "obstacle": odes,
+                        "gap_mil": round(gap_b, 3),
+                        "required_mil": 0.0,
+                        "at_mil": [round(0.5 * (obb[0] + obb[2]), 2), round(0.5 * (obb[1] + obb[3]), 2)],
+                    }
+                )
+        already_hit_refs |= {h["obstacle"] for h in out if h["kind"] == "component_body_collision"}
+        for odes, osb in self.comp_silk_bboxes_by_side.get(lid, ()):
+            if odes in ign or odes in already_hit_refs:
+                continue
+            gap_s = self._rect_signed_gap(bbox, osb)
+            if gap_s < -2.0 - 0.05:
+                out.append(
+                    {
+                        "kind": "component_silk_courtyard_overlap",
+                        "ref": ref,
+                        "layer_id": lid,
+                        "obstacle": odes,
+                        "gap_mil": round(gap_s, 3),
+                        "required_mil": -2.0,
+                        "at_mil": [round(0.5 * (osb[0] + osb[2]), 2), round(0.5 * (osb[1] + osb[3]), 2)],
                     }
                 )
 
@@ -1552,10 +1592,24 @@ class _BoardObstacleIndex:
                     hits.append({"kind": "silk_over_via", "ref": ref, "obstacle": f"VIA({ov.net})", "at_mil": [round(ov.x, 2), round(ov.y, 2)]})
                     return hits
 
+        seen_body_hit: set[str] = set()
         for odes, obb in self.comp_bboxes_by_side.get(copper_lid, ()):
             if odes in ign:
                 continue
             if self._rect_signed_gap(tb, obb) < -0.05:
+                hits.append({"kind": "silk_over_body", "ref": ref, "obstacle": odes, "at_mil": [round(cx, 2), round(cy, 2)]})
+                return hits
+        for odes, obb in self.comp_body_bboxes_by_side.get(copper_lid, ()):
+            if odes in ign or odes in seen_body_hit:
+                continue
+            if self._rect_signed_gap(tb, obb) < -0.05:
+                seen_body_hit.add(odes)
+                hits.append({"kind": "silk_over_body", "ref": ref, "obstacle": odes, "at_mil": [round(cx, 2), round(cy, 2)]})
+                return hits
+        for odes, osb in self.comp_silk_bboxes_by_side.get(copper_lid, ()):
+            if odes in ign or odes in seen_body_hit:
+                continue
+            if self._rect_signed_gap(tb, osb) < -0.05:
                 hits.append({"kind": "silk_over_body", "ref": ref, "obstacle": odes, "at_mil": [round(cx, 2), round(cy, 2)]})
                 return hits
 
