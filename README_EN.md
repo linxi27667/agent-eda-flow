@@ -1,6 +1,6 @@
 # agent-eda-flow
 
-Start with [Agent-authored drawing](docs/AGENT_DRAWING.md). Trace real pins with `signal`, compose clean modules with `sch-compose`, draft explicit geometry with the 14-mode `pcb-ruler`, `draw-sch`, and `draw-pcb`, then reopen and verify through offline gates, dual-side solderability hard gates, Shapely RS-274X copper LVS, native WebGPU 3D capture, and EasyEDA Pro native DRC.
+Start with [Agent-authored drawing](docs/AGENT_DRAWING.md). Trace real pins with `signal`, compose clean modules with `sch-compose` (now with declarative `links`), draft explicit geometry with the 19-mode `pcb-ruler`, `draw-sch`, and `draw-pcb`, then reopen and verify through offline gates, dual-side solderability hard gates, Wave 7.8 native-clearance parity, Shapely RS-274X copper LVS & return-corridor projection, native WebGPU 3D capture, and EasyEDA Pro native DRC.
 
 Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, exit codes `0 / 1 / 2`). Install the [geometry extra](docs/W02_ARTWORK_LVS.md) (Shapely) to reconstruct ordered RS-274X regions, clear polarity, and plated through-hole connectivity. Missing evidence or unavailable geometry exits `2`. Offline PASS never authorizes manufacturing release. See [W0–W1 baseline](docs/W01_VERIFICATION.md), [W3 native batch](docs/W03_NATIVE_VERIFICATION.md), [W4 SPICE](docs/W04_SPICE_VERIFICATION.md), [W5 candidate optimizer](docs/W05_CANDIDATE_OPTIMIZER.md), and [W6 module contracts](docs/W06_MODULE_CONTRACTS.md).
 
@@ -11,9 +11,9 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
-[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.7-0E6B47.svg)](#wave-75--77-milestones)
+[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.8-0E6B47.svg)](#wave-75--78-milestones)
 
-**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.7`** · `47` active MCP tools + `.eext v4.0.0`):**
+**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.8`** · `47` active MCP tools + `.eext v4.0.0`):**
 
 - **12 Legacy Auto-Solvers Physically Removed (`v7.0`, `-70,820` lines)**: `pcb-place`, `pcb-route`, and `auto-layout` always exit `2` with guidance toward explicit Agent-authored commands (`signal`, `sch-compose`, `draw-sch`, `pcb-ruler`, `draw-pcb`).
 - **Zero Runtime Dependencies**: `dependencies = []` in `pyproject.toml`; pure Python 3.11+ reads and writes V4 `.eprj3` / `.epro2` in `<0.5s`. `lceda-pro` Desktop CLI is used exclusively for `SYS_LIB` pin inspection, pour rebuild, WebGPU 3D / 2D capture, native DRC, and Gerber/BOM/CPL export (never auto-place / auto-route).
@@ -21,7 +21,7 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 
 ---
 
-## Wave 7.5 → 7.7 Milestones
+## Wave 7.5 → 7.8 Milestones
 
 | Milestone | Key Engineering Upgrade | Verification |
 | :--- | :--- | :--- |
@@ -29,7 +29,8 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 | **`Wave 7.5.1`** (`a29ff7b`) | Native WebGPU 4-angle 3D capture (`mil` camera + auto-crop, `review_3d: VERIFIED`); OBB SAT / hollow connector cavity exemption / `L11` closure / `P17` / `P22` calibrated on **9 open-source golden boards** (anchored on `Candis-ESP32S31`); artisan primitives (`via_tented: true`, `fills`, `silk_texts`, `hide_designators`) & `place_relative`. | Zero false positives on hollow cavities; repeatable 3D review. |
 | **`Wave 7.6`** (`58d0394`) | Cross-board deterministic rulers (`via_pockets`, `prune_redundant`, `qfn_escape`) + P4 solder-mask dam guard; `outer_layer_gnd_pour: "guarded"` (18 mil HS diff / 20 mil crystal guards, `PROHIBIT ["COPPER","POUR"]` inheritance, `keep_island: false`); vendored `eprj3` `L010`/`L008`/`D010` fixes; **3-round `<1%` plateau stop-loss iron rule**. | `ESP32-P4+C6` achieves `0` dead / `0` slivers / `0` unstitched. |
 | **`Wave 7.6.1`** (`bb43ad1`) | Dual-side per-pad OBB **`solderability_pad_clearance`** (cross-side `L12` TH ↔ opposite SMD `<6.0 mil` error; exempts ±135° RF Y-switch shared pads) and **`tall_connector_solder_shadow`** (`<8.0 mil` warning). | **9/9 golden boards `delta = +0` zero regression** vs `58d0394` (`sp=0E`, `sh=0`). |
-| **`Wave 7.7`** | **100% passive 3D standardization, `P26`, standalone `STRING` `S4` gate, white-box anti-sticking, two-stage silkscreen flow & `Candis` pure red-copper palette**: `passive-3d.js` binds 13 verified official 3D models (`0201–1206` R/C & `L0201/L0402/L0603`), `--live` prefers `SYS_LIB` passive hydration; new **`P26_PART_STANDARDIZATION_AND_3D`** (`--strict-3d`, BOM fragmentation, `$1N*`/`$2N*` power/switch nets); `S4` now audits standalone `STRING` functional silkscreen (`layer_id in {3,4}`, exempts off-board legends & `JLCJLC*`); `P21` flags white-box touching/sticking (`<2.0 mil`). | 5/5 complete golden boards report **`100.0%` 3D**; native `V4.1.128` WebGPU capture confirms **`8/8` `0402/0603/0805` solids**; `eprj3 153/153 + 90/90`. |
+| **`Wave 7.7`** (`48623eb`) | **100% passive 3D standardization, `P26`, standalone `STRING` `S4` gate, white-box anti-sticking, two-stage silkscreen flow & `Candis` pure red-copper palette**: `passive-3d.js` binds 13 verified official 3D models (`0201–1206` R/C & `L0201/L0402/L0603`), `--live` prefers `SYS_LIB` passive hydration; new **`P26_PART_STANDARDIZATION_AND_3D`** (`--strict-3d`, BOM fragmentation, `$1N*`/`$2N*` power/switch nets); `S4` now audits standalone `STRING` functional silkscreen (`layer_id in {3,4}`, exempts off-board legends & `JLCJLC*`); `P21` flags white-box touching/sticking (`<2.0 mil`). | 5/5 complete golden boards report **`100.0%` 3D**; native `V4.1.128` WebGPU capture confirms **`8/8` `0402/0603/0805` solids**; `eprj3 153/153 + 90/90`. |
+| **`Wave 7.8`** | **Clean-room synthesis inspired by official `easyeda-enhanced-pcb-skill` / `easyeda-enhanced-schematic-skill` (zero black-box · 47 MCP frozen · `pcb-ruler` 14→19 modes)**: `hs_diff_geometry.py` (concentric rounded-45° diff pairs, true round-crest & joint bus tuning, ordered pair-window sampling with `via_stagger`/`station_delta`, same-layer & Type-C `A6/B6` checks, `<90°` tangent-angle audit); `fanout_channel_gate.py` (analytical arc/oval clearance, 1:1 native `ClearanceError` parity for `11.8 mil` outline & `PROHIBIT` overlap, non-summing contiguous channel capacity, near-pad escape gate, `<=26 mil` return stitching); `corridor_power_audit.py` (RS-274X return-corridor projection wired into `tapeout_signoff`, IPC-2221 branch current/IR budget, 4-wire Kelvin audit); `sch_links_guard.py` (declarative `sch-compose/v1` `links` + filter/CC/VBUS/XTAL topology guards). | `ruff 0`, `MCP=47`, AST zero-black-box, `+66` new tests passing. |
 
 ### `Candis-ESP32S31` Pure Red-Copper Dual-Color Palette (`Wave 7.7`)
 

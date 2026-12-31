@@ -3040,6 +3040,34 @@ def audit_pcb_geometry(
     for p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix in p26_rep["findings"]:
         add_finding("P26_PART_STANDARDIZATION_AND_3D", p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix)
 
+    # --- Wave 7.8 Native Clearance Parity, Acute Tangent Angles & Round-Tune Advisory Telemetry ---
+    from .fanout_channel_gate import audit_native_clearance_parity
+    from .hs_diff_geometry import audit_acute_tangent_angles, audit_round_tune
+
+    w78_clearance = audit_native_clearance_parity(pcb)
+    w78_acute = audit_acute_tangent_angles(pcb)
+    w78_round_tune = audit_round_tune(pcb)
+    for po in w78_clearance["prohibit_overlaps"][:12]:
+        add_finding(
+            "P22_BOARD_EDGE_AND_OVERHANG",
+            "warning",
+            f"W78_PROHIBIT:{po.get('net') or po.get('kind')}",
+            float(po.get("x", 0.0) or 0.0),
+            float(po.get("y", 0.0) or 0.0),
+            f"Wave 7.8 parity: {po.get('message') or 'track/via overlaps PROHIBIT region'}",
+            "Reroute track/via outside PROHIBIT keepout polygon or add explicit feedline gap.",
+        )
+    for oe in w78_clearance["outline_errors"][:12]:
+        add_finding(
+            "P22_BOARD_EDGE_AND_OVERHANG",
+            "warning",
+            f"W78_OUTLINE:{oe.get('item') or oe.get('kind')}",
+            float(oe.get("x", 0.0) or 0.0),
+            float(oe.get("y", 0.0) or 0.0),
+            f"Wave 7.8 parity: {oe.get('message') or 'copper/via < 11.8 mil from board outline'}",
+            "Move pad/mounting-hole/via inward to maintain >= 11.8 mil clearance from board outline.",
+        )
+
     from .pcb_metrics import compute_layout_health_profile
 
     layout_health_profile = compute_layout_health_profile(pcb)
@@ -3284,6 +3312,24 @@ def audit_pcb_geometry(
             "via_body_pad_dfm_p23": p23_rep["summary"],
             "power_and_advisories": p24_rep["summary"],
             "part_standardization_p26": p26_rep["summary"],
+            "native_clearance_parity_w78": {
+                "ok": w78_clearance["ok"],
+                "error_count": w78_clearance["error_count"],
+                "warning_count": w78_clearance["warning_count"],
+                "outline_error_count": len(w78_clearance["outline_errors"]),
+                "outline_advisory_count": len(w78_clearance["outline_advisories"]),
+                "prohibit_overlap_count": len(w78_clearance["prohibit_overlaps"]),
+                "track_via_error_count": len(w78_clearance["track_via_errors"]),
+                "hole_copper_error_count": len(w78_clearance["hole_copper_errors"]),
+            },
+            "acute_tangent_angles_w78": {
+                "ok": w78_acute["ok"],
+                "acute_count": w78_acute["acute_count"],
+            },
+            "round_tune_w78": {
+                "ok": w78_round_tune["ok"],
+                "flat_top_count": w78_round_tune["flat_top_count"],
+            },
             "layout_health_profile": layout_health_profile,
             "outer_layer_gnd_pour": outer_layer_gnd_pour_summary,
             "hv_nets_detected": sorted(hv_nets),

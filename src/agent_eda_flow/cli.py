@@ -205,9 +205,19 @@ def main(argv: list[str] | None = None) -> int:
             "prune-redundant",
             "qfn_escape",
             "qfn-escape",
+            "rounded45_pair",
+            "rounded45-pair",
+            "round_tune",
+            "round-tune",
+            "check_channels",
+            "check-channels",
+            "near_fanout",
+            "near-fanout",
+            "return_stitch",
+            "return-stitch",
         ],
         default=None,
-        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, bundle_inspect, place_array, place_relative, via_pockets, prune_redundant, or qfn_escape (may also be given inside --spec)",
+        help="Ruler mode (19 deterministic modes incl. Wave 7.8 rounded45_pair, round_tune, check_channels, near_fanout, return_stitch)",
     )
     pruler.add_argument("--spec", type=Path, default=None, help="Path to JSON spec for the selected ruler mode")
     pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor/bundle_inspect/gloss query")

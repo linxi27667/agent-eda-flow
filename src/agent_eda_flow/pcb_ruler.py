@@ -7249,7 +7249,19 @@ SUPPORTED_RULER_MODES: tuple[str, ...] = (
     "via_pockets",
     "prune_redundant",
     "qfn_escape",
+    "rounded45_pair",
+    "round_tune",
+    "check_channels",
+    "near_fanout",
+    "return_stitch",
 )
+
+
+def _load_ruler_pcb(project_path: Path | None, pcb: ParsedPcb | None, mode_name: str) -> ParsedPcb:
+    loaded = _load_pcb_optional(project_path, pcb)
+    if loaded is None:
+        raise ValueError(f"{mode_name} requires --path / project_path (or ParsedPcb)")
+    return loaded
 
 
 def run_pcb_ruler(
@@ -7289,6 +7301,81 @@ def run_pcb_ruler(
         return compute_prune_redundant(spec, project_path=project_path, pcb=pcb)
     if m == "qfn_escape":
         return compute_qfn_escape(spec, project_path=project_path, pcb=pcb)
+    if m == "rounded45_pair":
+        from .hs_diff_geometry import make_rounded45_pair
+
+        return make_rounded45_pair(
+            spine=spec["spine"],
+            width_mil=float(spec["width_mil"]),
+            gap_mil=float(spec["gap_mil"]),
+            radius_mil=float(spec["radius_mil"]),
+            min_straight_mil=float(spec.get("min_straight_mil", 0.4)),
+            max_diagonal_mil=float(spec["max_diagonal_mil"]) if spec.get("max_diagonal_mil") is not None else None,
+            layer_id=int(spec.get("layer_id", 1)),
+            pos_net=str(spec.get("pos_net", "DIFF_P")),
+            neg_net=str(spec.get("neg_net", "DIFF_N")),
+        )
+    if m == "round_tune":
+        from .hs_diff_geometry import fit_round_tune, plan_bus_tune
+
+        if "items" in spec and "lanes" not in spec:
+            cands = fit_round_tune(
+                spec["items"],
+                target_extra_mil=float(spec["target_extra_mil"]) if spec.get("target_extra_mil") is not None else None,
+                pitches_mil=spec.get("pitches_mil"),
+                radii_mil=spec.get("radii_mil"),
+                clearance_mil=float(spec.get("clearance_mil", 4.0)),
+                min_leg_gap_mil=float(spec.get("min_leg_gap_mil", 12.0)),
+                max_amplitude_mil=float(spec.get("max_amplitude_mil", 50.0)),
+                max_units=int(spec.get("max_units", 12)),
+            )
+            return {"mode": "round_tune", "ok": bool(cands), "candidates": cands}
+        res = plan_bus_tune(spec)
+        return {"mode": "round_tune", **res}
+    if m == "check_channels":
+        from .fanout_channel_gate import measure_channel_capacity
+
+        board = _load_ruler_pcb(project_path, pcb, "check_channels")
+        return {"mode": "check_channels", **measure_channel_capacity(board, spec.get("channels") or [])}
+    if m == "near_fanout":
+        from .fanout_channel_gate import audit_fanout_gate, propose_near_fanout
+
+        board = _load_ruler_pcb(project_path, pcb, "near_fanout")
+        cfg = spec.get("cfg") or spec.get("fanout") or {}
+        req_ch = spec.get("required_channels") or spec.get("channels")
+        if bool(spec.get("audit")) or not spec.get("pin_ref"):
+            return {"mode": "near_fanout", **audit_fanout_gate(board, cfg, required_channels=req_ch)}
+        return {
+            "mode": "near_fanout",
+            **propose_near_fanout(
+                board,
+                pin_ref=str(spec["pin_ref"]),
+                width_mil=float(spec.get("width_mil", 4.0)),
+                drill_mil=float(spec.get("drill_mil", 8.0)),
+                diam_mil=float(spec.get("diam_mil", 16.0)),
+                cfg=cfg,
+                required_channels=req_ch,
+                bends=bool(spec.get("bends", True)),
+            ),
+        }
+    if m == "return_stitch":
+        from .fanout_channel_gate import propose_return_vias
+
+        board = _load_ruler_pcb(project_path, pcb, "return_stitch")
+        return {
+            "mode": "return_stitch",
+            **propose_return_vias(
+                board,
+                signal_nets=spec.get("signal_nets") or (),
+                ground_net=str(spec.get("ground_net", "GND")),
+                diam_mil=float(spec.get("diam_mil", 16.0)),
+                drill_mil=float(spec.get("drill_mil", 8.0)),
+                gap_mil=float(spec.get("gap_mil", 6.3)),
+                max_dist_mil=float(spec.get("max_dist_mil", 26.0)),
+                search_radius_mil=float(spec.get("search_radius_mil", 63.0)),
+                step_mil=float(spec.get("step_mil", 2.0)),
+            ),
+        }
     raise ValueError(
         f"Unknown pcb_ruler mode {mode!r}; expected one of {', '.join(SUPPORTED_RULER_MODES)}"
     )

@@ -692,7 +692,8 @@ def test_wave76_47_mcp_freeze_cli_agents_budget_and_pyproject(tmp_path: Path, ca
     ruler_tool = next(t for t in mcp_server.TOOLS if t["name"] == "eda_pcb_ruler")
     modes = set(ruler_tool["inputSchema"]["properties"]["mode"]["enum"])
     assert {"via_pockets", "prune_redundant", "qfn_escape"} <= modes
-    assert set(SUPPORTED_RULER_MODES) == modes and len(modes) == 14
+    assert {"rounded45_pair", "round_tune", "check_channels", "near_fanout", "return_stitch"} <= modes
+    assert set(SUPPORTED_RULER_MODES) == modes and len(modes) == 19
 
     # AGENTS.md byte budget strictly <= 8,192 B
     agents_bytes = (REPO_ROOT / "AGENTS.md").stat().st_size
