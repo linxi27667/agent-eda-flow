@@ -1,7 +1,7 @@
 # EasyEDA 自动化架构与端到端流程
 
-> **架构总入口声明（`agent-eda-flow` · 协议基线 `v2.0.0` · 当前里程碑 `Wave 7.6.1`）**：
-> - **现行 Agent 自主绘改主引擎（必读）**：请优先阅读 [`AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md) 与 [`AGENT_DRAWING.md`](AGENT_DRAWING.md)，或执行 `uv run agent-eda roadmap`。`agent-eda`（**`47` 现役 MCP 工具** + `.eext v4.0.0` 伴生扩展）直接读写 V4 `.eprj3` / `.epro2` 执行追网（`signal`）、0-Token 模块排布（`sch-compose`）、显式原理图与 PCB 绘改（`draw-sch` / `draw-pcb`）、14 模式确定性制图尺子（`pcb-ruler`：含 `place_array`、`place_relative`、`via_pockets`、`prune_redundant`、`qfn_escape`、`diff_bundle`、`bus_river`、`power_fanout`、`via_fence`、`gloss`）、**`G_SCH1..19` + `P1..P25`（含 Wave 7.6.1 `solderability_pad_clearance` 与 `tall_connector_solder_shadow`）**、Shapely RS-274X 实铜 LVS 与三态 `tapeout-signoff`。历史 12 个自动布局/布线求解器已于 `v7.0` 物理移除（调用退出码 `2`）。
+> **架构总入口声明（`agent-eda-flow` · 协议基线 `v2.0.0` · 当前里程碑 `Wave 7.8`）**：
+> - **现行 Agent 自主绘改主引擎（必读）**：请优先阅读 [`AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md) 与 [`AGENT_DRAWING.md`](AGENT_DRAWING.md)，或执行 `uv run agent-eda roadmap`。`agent-eda`（**`47` 现役 MCP 工具** + `.eext v4.0.0` 伴生扩展）直接读写 V4 `.eprj3` / `.epro2` 执行追网（`signal`）、0-Token 模块排布（`sch-compose` 含 Wave 7.8 声明式 `links`）、显式原理图与 PCB 绘改（`draw-sch` / `draw-pcb`）、**19 模式确定性制图尺子**（`pcb-ruler`：含 Wave 7.8 `rounded45_pair`/`round_tune`/`check_channels`/`near_fanout`/`return_stitch` + `place_array`/`place_relative`/`via_pockets`/`prune_redundant`/`qfn_escape`/`diff_bundle`/`bus_river`/`power_fanout`/`via_fence`/`gloss`）、**`G_SCH1..19` + `P1..P26`（`--strict-3d`，含独立 `STRING S4`、`solderability_pad_clearance`、`tall_connector_solder_shadow` 与 Wave 7.8 原生 `11.8 mil`/`PROHIBIT` 对齐）**、Shapely RS-274X 实铜 LVS 与回流走廊投影及三态 `tapeout-signoff`。历史 12 个自动布局/布线求解器已于 `v7.0` 物理移除（调用退出码 `2`）。
 > - **真机客户端与旧栈边界（第 1～5 节适用范围）**：下方第 1～5 节仅用于**嘉立创客户端只读校验（`client-verify --sch-drc / --pcb-drc / --export-fab` + 4 视角 WebGPU 3D `review_3d: VERIFIED`）与历史桥接对照**；严格禁止调用嘉立创客户端自带自动布局 / 自动布线。
 
 本文是跨 agent 的通用操作流程。它说明工具如何衔接、写入前后如何建立证据，以及哪里必须停止交由用户判断。具体板卡的电气约束仍由当次项目文件、芯片手册和用户给出的目标决定。

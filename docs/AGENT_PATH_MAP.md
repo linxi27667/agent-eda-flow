@@ -20,7 +20,7 @@ For new release candidates, start with [the datasheet and assembly quality contr
 agent-eda-flow/
 ├── AGENTS.md                        # 所有 AI Agent 进仓第一读（硬规矩 + 快速入口）
 ├── docs/AGENT_PATH_MAP.md           # 本文件：6 阶段执行路径图 + 源码编码地图
-├── extension/                       # v3.7 嘉立创 EDA 专业版零权限伴生扩展（extension.json / src / dist / iframe）
+├── extension/                       # v4.0.0 嘉立创 EDA 专业版零权限伴生扩展（extension.json / src / dist / iframe）
 ├── scripts/build_extension.py       # Python -> 扩展单源同步、图标生成、.eext 打包与 jlc-ext.com 合规校验
 ├── skills/agent-eda-flow/           # 内嵌硬件工程专家知识库（SKILL.md + 16 篇实战手册 + pcb-design-workflow.md）
 ├── evals/                           # 多模型同任务卡兼容评测（tasks.json / multi_model_bench.py / RESULTS.md）
@@ -28,16 +28,16 @@ agent-eda-flow/
 ├── tests/                           # 全量回归门禁（含 test_v370_extension_and_schematic_layout.py 等）
 └── src/agent_eda_flow/
     ├── [入口与宿主接入层]
-    │   ├── cli.py                   # 50 子命令 `agent-eda` CLI 统一路由
-    │   ├── mcp_server.py            # 53 工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
+    │   ├── cli.py                   # `agent-eda` CLI 统一路由
+    │   ├── mcp_server.py            # 47 现役工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
     │   └── mcp_installer.py         # 安全原子安装 MCP 到 WorkBuddy/Cursor/Claude/Codex/Antigravity
     │
     ├── [Phase 0 · 环境/规范/器件真值/叠层]
-    │   ├── env_paths.py             # 探测 lceda-pro、Freerouting、Fastroute、ngspice
+    │   ├── env_paths.py             # 探测 lceda-pro、ngspice 等本机工具
     │   ├── spec_gate.py             # 外部工作区初始化与五表 design-spec.md 冻结校验
     │   ├── parts_catalog.py         # 立创基础库/扩展库标准件检索
-    │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、原生 DRC/重建铺铜/截图/导出、工作区建档发布（client-project）与安全开窗（client-open）（禁用自动布线）
-    │   └── si_pi_engine.py          # 17 套嘉立创叠层 50/90/100Ω 阻抗反演 + IPC-2152 载流/压降
+    │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、原生 DRC/重建铺铜/4 视角 3D 截图/导出、工作区建档发布（client-project）与安全开窗（client-open）（禁用自动布线）
+    │   └── si_pi_engine.py          # 22 套嘉立创叠层 50/90/100Ω 阻抗反演 + IPC-2152 载流/压降
     │
     ├── [Phase 1 · 自适应 A4/A3 零重叠原理图建图/多单元拆分/正交直连/增量改版/物理与 PinMux 校验]
     │   ├── sch_builder.py           # 结构化多页原理图构建（preset="carbon" 自适应 A4/A3）与零 PCB 漂移增量 ECO
@@ -50,24 +50,22 @@ agent-eda-flow/
     │   ├── mcu_pinmux_validator.py  # STM32/ESP32 外设、封装引脚边界与 PinMux/AF 合法性门禁
     │   ├── audit.py                 # 网表电气/单端悬空/浪涌耐压倒推/LCSC 合规审查
     │   ├── physics_solver.py        # 跨导晶振 Gm_crit、片内微 LDO 容性过载、Buck/LDO/ADC/ESD 反向验算
+    │   ├── sch_links_guard.py       # Wave 7.8: sch-compose/v1 声明式 links 引脚支路扩展 + 滤波/Type-C CC/USB VBUS/晶振拓扑防呆
     │   ├── spice_gen.py             # 局部两跳切片直出 ngspice/LTspice .cir
     │   ├── live_sch_sdk.py          # 客户端分片放件/防反转文本/虚线框 JS 生成器
     │   └── lib_builder.py           # 陌生芯片自定义 Symbol + Footprint 构建
     │
-    ├── [Phase 2 · 规则驱动 Layout、宏布局、换脚与禁布区]
+    ├── [Phase 2–4 · 确定性制图尺子、显式落笔与 Wave 7.8 高速/扇出几何（旧自动求解器已于 v7.0 物理移除）]
+    │   ├── manual_design.py         # draw-sch / draw-pcb 显式坐标、走线、过孔、护栏铺铜、FILL、禁布、板槽、丝印与分色
+    │   ├── signal_trace.py          # 追引脚、跨网串联与支路查询
+    │   ├── pcb_ruler.py             # 19 模式确定性 PCB 制图尺子（含 Wave 7.8 rounded45_pair/round_tune/check_channels/near_fanout/return_stitch）
+    │   ├── hs_diff_geometry.py      # Wave 7.8: 同心圆弧 45° 差分对、真圆顶联合调长、局部窗口采样、Type-C A6/B6、锐角切线审计
+    │   ├── fanout_channel_gate.py   # Wave 7.8: 解析圆弧/椭圆盘精确铜距、1:1 原生 11.8 mil/PROHIBIT 对齐、非累加连续通道净宽、贴盘扇出与回流地孔
+    │   ├── corridor_power_audit.py  # Wave 7.8: RS-274X 实铜回流走廊投影、IPC-2221 支路电流/IR 压降预算、四线开尔文防劫持审查
     │   ├── board_plan.py            # `board-plan.json` 合同校验、锚点/焊盘邻近性/线层/制造阈值验算
     │   ├── pin_swap.py              # PinMux 安全约束 MCU 四边零交叉换脚编译器
-    │   ├── workflow_compiler.py     # `roadmap`、9 阶状态机 `workflow-check`、ASCII 分区、同构克隆、6 波次规划
-    │   ├── pcb_macros.py            # 工业 PLC 8 区 & 双裸片多核 SoC 6 区自动宏布局与 `layout_score` 评分器
-    │   └── pcb_placer.py            # SA 布局 + 工业宏（Buck/INA226/水平继电器/MCU护城河）+ AN2867晶振 + 铣槽 + 丝印求解
-    │
-    ├── [Phase 3 · 规则驱动四层布线与差分等长]
-    │   ├── pcb_router.py            # 前置内电腹底扇出 + PAVA逃逸 + 早停PathFinder + 7.5mil零短路救援 + 135°差分等长
-    │   └── specctra_dsn.py          # Specctra .dsn/.ses 导出导入 + 开源 Freerouting/Fastroute 调用
-    │
-    ├── [Phase 4 · 丝印]
-    │   ├── pcb_placer.py            # `solve_pcb_silkscreen`（Rule #7 防骑邻头 + Rule #8 黄框轻贴与 >=5mil 铜净空）
-    │   └── signoff_engine.py        # `audit_silkscreen_quality` 7 项丝印审计（含 S4_SILK_MISATTRIBUTED）
+    │   ├── workflow_compiler.py     # `roadmap`、11 阶状态机 `workflow-check`、ASCII 分区、同构克隆、6 波次规划
+    │   └── pcb_macros.py            # 工业 PLC 8 区 & 双裸片多核 SoC 6 区参考宏与 `layout_score` 评分器
     │
     ├── [Phase 5 · 终局再 Layout 微调、铺铜、DRC、LVS 与固件交接]
     │   ├── auto_layout.py           # 端到端串联编排与重试控制器（受 board-plan 约束保护）

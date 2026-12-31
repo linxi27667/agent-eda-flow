@@ -23,7 +23,7 @@ Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
 仅在用户手动填写本机回环地址 `http://127.0.0.1:<port>` 与配对令牌 `X-AEF-Token` 后启用（拒绝一切非回环地址，未配对时零后台网络流量）：
 
 - **立创官方库 1 秒直连反向 RPC 加速桥**：复用已登录全在线客户端的 `eda.lib_Device` / `getGeometry`，加速本机 AgentEDA Studio / MCP 查料与脚序获取（全程保持全在线模式）。
-- **双向 `.epro2` 副本同步与深度体检**：一键拉取 Studio / 自主绘改副本工程并在嘉立创以新工程打开复核（不覆盖源工程），或导出当前板卡进入本机引擎执行 **SCH 10 门禁 + PCB P1–P18 + IPC-2152 深度体检**。
+- **双向 `.epro2` 副本同步与深度体检**：一键拉取 Studio / 自主绘改副本工程并在嘉立创以新工程打开复核（不覆盖源工程），或导出当前板卡进入本机引擎执行 **SCH 19 门禁 + PCB P1–P26 + IPC-2152 深度体检**。
 - **Agent 自主绘改边界（禁用自动布局与自动布线）**：新板与改板统一由 Agent 通过 `signal` 查跨网/支路、`draw-sch` 显式绘制紧凑中文 `carbon-a4` 原理图、`draw-pcb` 在新副本显式落笔并重开核对；严禁调用嘉立创原生自动布局/自动布线、外部自动布线器或历史旧版黑盒求解流水线（详见 [`docs/PLUGIN_AND_BASE_CHARTER.md`](../docs/PLUGIN_AND_BASE_CHARTER.md)）。
 
 ## 3. 安装与权限说明
@@ -35,7 +35,7 @@ Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
 
 ## 4. 一键配置本机环境 & IDE MCP（可选）
 
-仅在需要联动完整 53 工具 Python 引擎 / Studio 时执行（自动保留已有 MCP 配置）：
+仅在需要联动完整 47 工具 Python 引擎 / Studio 时执行（自动保留已有 MCP 配置）：
 
 ```powershell
 # Windows (PowerShell)

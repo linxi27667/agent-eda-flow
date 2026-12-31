@@ -38,21 +38,27 @@ Keep `GND` and power `FILL` copper blocks native red copper (`specialColor = nul
 
 ---
 
-## Verified Real-Board Gallery (`Wave 7.6.1` · Native WebGPU 3D & 2D)
+## Verified Real-Board Gallery (`Wave 7.8` · Native WebGPU 3D & 2D)
 
-All images live under [`docs/assets/showcase_v761/`](docs/assets/showcase_v761/) (`<= 350 KB` each, EXIF stripped).
+All images live under [`docs/assets/showcase_v761/`](docs/assets/showcase_v761/) and [`docs/assets/showcase_v78/`](docs/assets/showcase_v78/) (`<= 350 KB` each, EXIF stripped).
 
-| Board & Specs | 3D Iso | 3D Top / Bottom | 2D Copper (Candis 4-Color) |
+| Board & Specs | 3D Iso | 3D Top / Bottom | 2D Copper |
 | :--- | :---: | :---: | :---: |
+| **`TitanEdge-S31-4G-NFC 6L`**<br>`86×58mm R3.0` · `254` parsed (**`243/243 = 100%` 3D**) · `JLC06161H-3313`<br>`ESP32-S31` + `EG800AK` 4G/GNSS + `PN532` NFC + `LAN8720A` 100M ETH + triple Buck + `3×` fiducials<br>`189/189 (100%)`, companion **`94 A`**, native **`pcb_drc 0` (126 rules)**, `S4=0`, `solder 0E/0W`, `shadow 0`, **6L LVS `PASS` (1,093 drills)** | <img src="docs/assets/showcase_v78/titanedge_3d_iso.jpg" width="240" alt="TitanEdge 3D Iso"> | <img src="docs/assets/showcase_v78/titanedge_3d_top.jpg" width="210" alt="TitanEdge 3D Top"><br><img src="docs/assets/showcase_v78/titanedge_3d_bottom.jpg" width="210" alt="TitanEdge 3D Bottom"> | <img src="docs/assets/showcase_v78/titanedge_2d.jpg" width="220" alt="TitanEdge 2D Copper"> |
 | **`CoreH7-SDRAM-RF 6L`**<br>`72×50mm` · `116` parts · `JLC06161H-3313`<br>`STM32H743IIT6` + backside 32MB TSOP-54 SDRAM + `W25Q128` + `SX1262` LoRa 50Ω SMA + dual CAN-FD + 40P RGB565<br>Native `sch_drc 0/0`, **`pcb_drc 0`**, `5/5` pours (`0` dead), `solder 0E/0W`, `shadow 0`, **6L copper LVS `PASS`** (116/116), 3 live dual-screen recordings | <img src="docs/assets/showcase_v761/coreh7_3d_iso.jpg" width="240" alt="CoreH7 3D Iso"> | <img src="docs/assets/showcase_v761/coreh7_3d_top.jpg" width="210" alt="CoreH7 3D Top"><br><img src="docs/assets/showcase_v761/coreh7_3d_bottom.jpg" width="210" alt="CoreH7 3D Bottom"> | <img src="docs/assets/showcase_v761/coreh7_2d.png" width="220" alt="CoreH7 2D Copper"> |
 | **`ESP32-P4+C6 Media 6L v3`**<br>`76×52mm` · `225` parts / `8` sheets<br>`171/171 (100%)`, `11/11` HS diff (`P18=0E/0W`, `78.3%`), `7/7` guarded pours (`0` dead / `0` slivers), `300` GND vias<br>Native `sch_drc 0/0/0`, **`pcb_drc 0`**, `solder 0E/0W`, `shadow 0`, **6L copper LVS `PASS (full)`**, `Gerber 770.9 KB` | <img src="docs/assets/showcase_v761/esp32p4_3d_iso.jpg" width="240" alt="ESP32-P4 3D Iso"> | <img src="docs/assets/showcase_v761/esp32p4_3d_top.jpg" width="210" alt="ESP32-P4 3D Top"><br><img src="docs/assets/showcase_v761/esp32p4_3d_bottom.jpg" width="210" alt="ESP32-P4 3D Bottom"> | <img src="docs/assets/showcase_v761/esp32p4_2d.png" width="220" alt="ESP32-P4 2D Copper"> |
 | **`PocketEdge-S3-Mini v2 candis`**<br>`40×30mm R2.2` · `88` parts (**`57×0201`**)<br>2.4GHz ceramic antenna + IPEX `±135°` Y-switch, 6L RF keepout + `28`-via GND fence, Candis 4-color (`GND=null`, 16 key nets)<br>Native `sch_drc 0/0/0`, **`pcb_drc 0`**, `5/5` pours (`0` dead), `P21=0E/2W`, `solder 0E/0W`, `shadow 0`, **6L LVS `0` err** | <img src="docs/assets/showcase_v761/pocketedge_3d_iso.jpg" width="240" alt="PocketEdge 3D Iso"> | <img src="docs/assets/showcase_v761/pocketedge_3d_top.jpg" width="210" alt="PocketEdge 3D Top"><br><img src="docs/assets/showcase_v761/pocketedge_3d_bottom.jpg" width="210" alt="PocketEdge 3D Bottom"> | <img src="docs/assets/showcase_v761/pocketedge_2d.png" width="220" alt="PocketEdge 2D Copper"> |
 | **`MiniPSU-PD65 4L`**<br>`68×46mm` · `99` parts · `JLC04161H-7628`<br>65W USB-C PD + dual Buck `TPS54560`/`MP2451` + `11` solid `FILL` power blocks + Amass XT30<br>`P21=0E/0W`, `solder 0E/0W`, `shadow 0`, `pcb-audit 0E/5W`, `8/8` pours (`0` dead), **4L LVS `PASS`**, 3D `VERIFIED` | <img src="docs/assets/showcase_v761/minipsu_3d_iso.jpg" width="240" alt="MiniPSU 3D Iso"> | <img src="docs/assets/showcase_v761/minipsu_3d_top.jpg" width="210" alt="MiniPSU 3D Top"><br><img src="docs/assets/showcase_v761/minipsu_3d_bottom.jpg" width="210" alt="MiniPSU 3D Bottom"> | <img src="docs/assets/showcase_v761/minipsu_2d.png" width="220" alt="MiniPSU 2D Copper"> |
 
+<img src="docs/assets/showcase_v78/titanedge_before_after_3d.jpg" width="760" alt="TitanEdge Wave 7.7 3D Standardization Before vs After">
+
+<img src="docs/assets/showcase_v78/titanedge_native_0drc.jpg" width="372" alt="TitanEdge Native 0-DRC"> <img src="docs/assets/showcase_v78/titanedge_plugin_94a.jpg" width="372" alt="TitanEdge Companion Plugin 94 A">
+
 <img src="docs/assets/showcase_v761/esp32p4_guarded_pour.jpg" width="760" alt="ESP32-P4+C6 L1 Guarded Outer GND Pour">
 
 ### Honest Boundaries (Incl. Baseline & Ongoing Stress Test)
 
+- **`TitanEdge-S31-4G-NFC 6L`**: inherits two v1 Buck SW auto net names (`$1N79`/`$1N80`, `P26` warning only, LVS unaffected); 6 bottom `L4` standalone strings use `mirror:false` for forward-readable WebGPU 3D; physical fab bring-up pending.
 - **`CoreH7-SDRAM-RF 6L`**: 1 discrete RX `P18` warning (`USB` `86.4%` PASS); `P20` 6 EPAD `off_45` / 2 `staircase` / 5 `detour`; VNA & bring-up pending.
 - **`PocketEdge-S3-Mini v2 candis`**: offline `eprj3` flags 38 intentionally unmarked NC pins and a `FILL_VBUS_PROT_IN_L1` note.
 - **`MiniPSU-PD65 4L`**: `cp4_verify.json` logs 4 duplicate `layerId:12` M3 cutout `Hole` `otherClearance` hints (4 physical corner holes verified in `GKO`/3D); upstream `sch/s5` has 19 unmarked NC pins.
@@ -67,7 +73,7 @@ All images live under [`docs/assets/showcase_v761/`](docs/assets/showcase_v761/)
 flowchart TD
     S["Start: agent-eda roadmap --path PROJ / eda_workflow_check"] --> P0["Phase 0: 5-Table Freeze, LCSC Pin Hydration & 22-Stackup SI"]
     P0 --> P1["Phase 1: sch-compose / draw-sch / sch-build -> pinmux-check -> sch-audit (G_SCH1..19) -> native sch-drc"]
-    P1 --> P2["Phase 2: 14-mode pcb-ruler (place_array / place_relative / via_pockets / qfn_escape / diff_bundle) -> draw-pcb"]
+    P1 --> P2["Phase 2: 19-mode pcb-ruler (incl. Wave 7.8 rounded45_pair / round_tune / check_channels / near_fanout / return_stitch) -> draw-pcb"]
     P2 --> P3["Phase 3: guarded outer GND pour + ground-stitch + Stage C STRING silk -> pcb-audit (P1..P26 --strict-3d)"]
     P3 --> P4["Phase 4: client-verify --pcb-drc --export-fab (3D VERIFIED) -> tapeout-signoff (0/1/2) -> handoff"]
 ```
@@ -108,7 +114,7 @@ uv run python scripts/build_extension.py
 # Output: extension/dist/agent-eda-flow-companion-4.0.0.eext
 ```
 
-## Testing & Verification (`Wave 7.7`)
+## Testing & Verification (`Wave 7.8`)
 
 ```bash
 (cd vendor/easyeda-eprj3 && npm test)
@@ -117,7 +123,7 @@ uv run pytest -v
 ```
 
 - `ruff check src tests evals scripts`: **`All checks passed!`**
-- `pytest -q`: **`674 passed, 2 skipped, 0 failed`** (`676` total)
+- `pytest -q` (dual-OS GitHub Actions CI **`52969559788`**): **`735 passed, 7 skipped, 0 failed`** (`742` total)
 - `vendor/easyeda-eprj3`: `smoke.js` **`153/153`**, `dfm.js` **`90/90`**
 - `validate-schemas`: **`47/47/47` · `0` violations**; `deterministic-mcp`: **`6/6 PASS`** (`47` tools)
 - Golden calibration: 5/5 complete golden boards **`100.0%` 3D**, `+0` new white-box errors across 9/9 boards, native `V4.1.128` 3D **`8/8` `0402/0603/0805` solids**

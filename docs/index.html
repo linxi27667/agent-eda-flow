@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>agent-eda-flow · Wave 7.6.1 Hardware Monograph &amp; 3D/2D Showcase</title>
+<title>agent-eda-flow · Wave 7.8 Hardware Monograph &amp; 5-Board 3D/2D Showcase</title>
 <style>
 :root {
   --bg: #F6F5F0;
@@ -210,9 +210,9 @@ button { font-family: inherit; cursor: pointer; }
 }
 .note-box strong { color: var(--ink); }
 
-/* 4-Card Thumb Strip */
+/* 5-Card Thumb Strip */
 .thumb-grid {
-  margin-top: 16px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+  margin-top: 16px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px;
 }
 .thumb-card {
   border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
@@ -229,8 +229,8 @@ button { font-family: inherit; cursor: pointer; }
 .thumb-name { font-size: 13px; font-weight: 700; color: var(--ink); }
 .thumb-meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-muted); margin-top: 2px; }
 
-/* Wave Evolution 4-Col */
-.wave-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+/* Wave Evolution 3x2 */
+.wave-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .wave-card {
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 16px;
   display: flex; flex-direction: column; gap: 8px; min-width: 0;
@@ -345,12 +345,12 @@ tbody tr:last-child td { border-bottom: none; }
     <a class="brand" href="#top">
       <span class="brand-mark">AE</span>
       <span class="brand-name">agent-eda-flow</span>
-      <span class="ver-chip">Wave 7.6.1 · v2.0.0</span>
+      <span class="ver-chip">Wave 7.8 · v2.0.0</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
       <a href="#workbench" data-zh="实板展台" data-en="Showcase">实板展台</a>
-      <a href="#evolution" data-zh="技术跃升" data-en="Wave 7.5–7.6.1">技术跃升</a>
-      <a href="#palette" data-zh="配色与护栏" data-en="Palette &amp; Pour">配色与护栏</a>
+      <a href="#evolution" data-zh="技术跃升" data-en="Wave 7.5–7.8">技术跃升</a>
+      <a href="#palette" data-zh="配色与3D" data-en="Palette &amp; 3D">配色与3D</a>
       <a href="#workflow" data-zh="去黑盒架构" data-en="Architecture">去黑盒架构</a>
       <a href="#boundaries" data-zh="诚实边界" data-en="Boundaries">诚实边界</a>
       <a href="#benchmark" data-zh="门禁与验收" data-en="Verification">门禁与验收</a>
@@ -366,16 +366,16 @@ tbody tr:last-child td { border-bottom: none; }
   <section class="hero">
     <div class="container">
       <span class="hero-kicker" data-zh="#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源" data-en="#JLCPCB EDA AI Contest · Tooling Track · MIT License">#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源</span>
-      <h1 class="hero-title" data-zh="Wave 7.6.1 零黑盒自主画板底座与四板真机 3D/2D 展台" data-en="Wave 7.6.1 Zero-Black-Box EDA Base &amp; 4-Board Native 3D/2D Showcase">Wave 7.6.1 零黑盒自主画板底座与四板真机 3D/2D 展台</h1>
-      <p class="hero-sub" data-zh="面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以真机 WebGPU 3D、可焊性硬门禁、实铜 RS-274X LVS 与原生 DRC 闭环验真。" data-en="Deterministic drafting rulers, 47 active MCP tools, and the .eext v4.0.0 companion extension for AI Agents and EasyEDA Pro (.eprj3 / .epro2). All 12 legacy auto-solvers are removed; every board closes through native WebGPU 3D, solderability hard gates, Shapely RS-274X copper LVS, and native DRC.">面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以真机 WebGPU 3D、可焊性硬门禁、实铜 RS-274X LVS 与原生 DRC 闭环验真。</p>
+      <h1 class="hero-title" data-zh="Wave 7.8 零黑盒自主画板底座与五板真机 3D/2D 展台" data-en="Wave 7.8 Zero-Black-Box EDA Base &amp; 5-Board Native 3D/2D Showcase">Wave 7.8 零黑盒自主画板底座与五板真机 3D/2D 展台</h1>
+      <p class="hero-sub" data-zh="面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的 19 模式确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以 100% 真实 3D 标准化、真机 WebGPU 3D、可焊性与原生 DRC 对齐门禁、RS-274X 实铜 LVS 及回流走廊投影闭环验真。" data-en="19-mode deterministic drafting rulers, 47 active MCP tools, and the .eext v4.0.0 companion extension for AI Agents and EasyEDA Pro (.eprj3 / .epro2). All 12 legacy auto-solvers are removed; every board closes through 100% passive 3D standardization, native WebGPU 3D, solderability &amp; native-DRC parity gates, Shapely RS-274X copper LVS, and return-corridor projection.">面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的 19 模式确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以 100% 真实 3D 标准化、真机 WebGPU 3D、可焊性与原生 DRC 对齐门禁、RS-274X 实铜 LVS 及回流走廊投影闭环验真。</p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="#workbench" data-zh="浏览 4 块实板 3D/2D 展台" data-en="Explore 4-Board 3D/2D Workbench">浏览 4 块实板 3D/2D 展台</a>
+        <a class="btn btn-primary" href="#workbench" data-zh="浏览 5 块实板 3D/2D 展台" data-en="Explore 5-Board 3D/2D Workbench">浏览 5 块实板 3D/2D 展台</a>
         <a class="btn" href="https://github.com/linxi27667/agent-eda-flow/blob/main/README.md" target="_blank" rel="noopener" data-zh="阅读中文 README" data-en="Chinese README">阅读中文 README</a>
         <a class="btn" href="https://github.com/linxi27667/agent-eda-flow/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener" data-zh="验收台账 ACCEPTANCE" data-en="ACCEPTANCE Table">验收台账 ACCEPTANCE</a>
       </div>
       <div class="kpi-strip">
         <div class="kpi-cell">
-          <div class="kpi-val pass">4</div>
+          <div class="kpi-val pass">5</div>
           <div class="kpi-lbl" data-zh="真机 3D/2D 实板展品（+ 1 基线 / 1 压测）" data-en="Verified 3D/2D Boards (+1 baseline / 1 stress)">真机 3D/2D 实板展品（+ 1 基线 / 1 压测）</div>
         </div>
         <div class="kpi-cell">
@@ -383,8 +383,8 @@ tbody tr:last-child td { border-bottom: none; }
           <div class="kpi-lbl" data-zh="OpenAI / Anthropic / Gemini MCP Schema" data-en="OpenAI / Anthropic / Gemini MCP Schema">OpenAI / Anthropic / Gemini MCP Schema</div>
         </div>
         <div class="kpi-cell">
-          <div class="kpi-val pass">9 / 9 (+0)</div>
-          <div class="kpi-lbl" data-zh="开源标杆板 Wave 7.6.1 回归零增量" data-en="Golden Calibration Boards Zero Regression">开源标杆板 Wave 7.6.1 回归零增量</div>
+          <div class="kpi-val pass">19 模式</div>
+          <div class="kpi-lbl" data-zh="pcb-ruler 确定性几何尺子（Wave 7.8 +5）" data-en="pcb-ruler Deterministic Modes (Wave 7.8 +5)">pcb-ruler 确定性几何尺子（Wave 7.8 +5）</div>
         </div>
         <div class="kpi-cell">
           <div class="kpi-val">0</div>
@@ -398,8 +398,8 @@ tbody tr:last-child td { border-bottom: none; }
     <div class="container">
       <div class="sec-head">
         <div class="sec-num">01 / INTERACTIVE SHOWCASE</div>
-        <h2 class="sec-title" data-zh="四块真实量产级 2D/3D 实板交互展台" data-en="Four Verified Production-Grade 2D/3D Boards">四块真实量产级 2D/3D 实板交互展台</h2>
-        <p class="sec-desc" data-zh="全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D 与 2D 红铜实拍（已等比压缩至单图 <= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。" data-en="All visuals are native EasyEDA Pro V4.1.128 WebGPU 3D and 2D copper captures (<= 350 KB each, EXIF stripped). Click any viewport to inspect full screen.">全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D 与 2D 红铜实拍（已等比压缩至单图 &lt;= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。</p>
+        <h2 class="sec-title" data-zh="五块真实量产级 2D/3D 实板交互展台" data-en="Five Verified Production-Grade 2D/3D Boards">五块真实量产级 2D/3D 实板交互展台</h2>
+        <p class="sec-desc" data-zh="全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜与插件/DRC 实拍（共 24 张，单图 <= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。" data-en="All visuals are native EasyEDA Pro V4.1.128 WebGPU 3D, 2D copper, and live plugin/DRC captures (24 assets, <= 350 KB each, EXIF stripped). Click any viewport to inspect full screen.">全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜与插件/DRC 实拍（共 24 张，单图 &lt;= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。</p>
       </div>
 
       <div id="board-tabs" class="tab-bar" role="tablist" aria-label="Select Board"></div>
@@ -411,7 +411,7 @@ tbody tr:last-child td { border-bottom: none; }
             <div id="stage-meta" class="stage-meta"></div>
           </div>
           <div id="stage-canvas" class="stage-canvas" role="button" tabindex="0" aria-label="Zoom image">
-            <img id="stage-img" src="assets/showcase_v761/coreh7_3d_iso.jpg" alt="Board preview">
+            <img id="stage-img" src="assets/showcase_v78/titanedge_3d_iso.jpg" alt="TitanEdge-S31-4G-NFC 6L preview">
           </div>
           <div class="stage-foot">
             <span id="stage-caption"></span>
@@ -428,8 +428,8 @@ tbody tr:last-child td { border-bottom: none; }
   <section id="evolution" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">02 / WAVE 7.5 → 7.6.1</div>
-        <h2 class="sec-title" data-zh="四大关键版本跃升（零黑盒工程演进）" data-en="Four Major Engineering Milestones (Wave 7.5 → 7.6.1)">四大关键版本跃升（零黑盒工程演进）</h2>
+        <div class="sec-num">02 / WAVE 7.5 → 7.8</div>
+        <h2 class="sec-title" data-zh="六大关键版本跃升（零黑盒工程演进）" data-en="Six Major Engineering Milestones (Wave 7.5 → 7.8)">六大关键版本跃升（零黑盒工程演进）</h2>
         <p class="sec-desc" data-zh="由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一次规则升级都绑定确定性单元测试与真机 DRC 实证。" data-en="Driven by 9 open-source golden boards and real 4L/6L/12L builds; every rule ships with deterministic tests and native DRC verification.">由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一次规则升级都绑定确定性单元测试与真机 DRC 实证。</p>
       </div>
       <div class="wave-grid">
@@ -473,6 +473,26 @@ tbody tr:last-child td { border-bottom: none; }
             <li data-zh="9/9 开源标杆板对比 <code>58d0394</code> 全部 <code>delta = +0</code> 零回归" data-en="9/9 golden boards show <code>delta = +0</code> zero regression vs <code>58d0394</code>">9/9 开源标杆板对比 <code>58d0394</code> 全部 <code>delta = +0</code> 零回归</li>
           </ul>
         </article>
+        <article class="wave-card">
+          <span class="wave-tag">Wave 7.7 · 48623eb</span>
+          <h3 data-zh="100% 器件 3D 标准化与独立 STRING 丝印" data-en="100% Passive 3D &amp; Standalone STRING S4">100% 器件 3D 标准化与独立 STRING 丝印</h3>
+          <ul>
+            <li data-zh="<code>passive-3d.js</code> 固化 13 套官方阻容感 3D 模型，<code>--live</code> 优先水化" data-en="<code>passive-3d.js</code> binds 13 official R/C/L 3D models with live hydration"><code>passive-3d.js</code> 固化 13 套官方阻容感 3D 模型，<code>--live</code> 优先水化</li>
+            <li data-zh="新增 <code>P26 --strict-3d</code>、BOM 碎片化与匿名电源网硬查" data-en="New <code>P26 --strict-3d</code>, BOM fragmentation &amp; anonymous power nets">新增 <code>P26 --strict-3d</code>、BOM 碎片化与匿名电源网硬查</li>
+            <li data-zh="升级 <code>S4</code> 纳管独立功能 <code>STRING</code>，<code>P21</code> 补白框防粘连" data-en="Upgraded <code>S4</code> audits standalone <code>STRING</code>; <code>P21</code> white-box anti-sticking">升级 <code>S4</code> 纳管独立功能 <code>STRING</code>，<code>P21</code> 补白框防粘连</li>
+            <li data-zh="固化两阶段丝印（A→B→C）与 <code>Candis</code> 纯红铜 2 色标准" data-en="Two-stage silkscreen (A→B→C) &amp; <code>Candis</code> pure red-copper 2-color palette">固化两阶段丝印（A→B→C）与 <code>Candis</code> 纯红铜 2 色标准</li>
+          </ul>
+        </article>
+        <article class="wave-card">
+          <span class="wave-tag">Wave 7.8 · e1a01de</span>
+          <h3 data-zh="同心圆弧差分、1:1 原生清障与回流走廊" data-en="Rounded-45° Diff, DRC Parity &amp; Return Corridor">同心圆弧差分、1:1 原生清障与回流走廊</h3>
+          <ul>
+            <li data-zh="<code>hs_diff_geometry.py</code>：同心圆弧 45° 差分、真圆顶联合等长、锐角切线审计" data-en="<code>hs_diff_geometry.py</code>: concentric arcs, round-crest bus tune, acute-angle audit"><code>hs_diff_geometry.py</code>：同心圆弧 45° 差分、真圆顶联合等长、锐角切线审计</li>
+            <li data-zh="<code>fanout_channel_gate.py</code>：解析弧/椭圆距、1:1 <code>11.8 mil</code> 板边与 <code>PROHIBIT</code> 对齐" data-en="<code>fanout_channel_gate.py</code>: analytical clearance, 1:1 <code>11.8 mil</code> outline/PROHIBIT parity"><code>fanout_channel_gate.py</code>：解析弧/椭圆距、1:1 <code>11.8 mil</code> 板边与 <code>PROHIBIT</code> 对齐</li>
+            <li data-zh="<code>corridor_power_audit.py</code>：RS-274X 实铜回流走廊、IPC-2221 压降、开尔文防劫持" data-en="<code>corridor_power_audit.py</code>: RS-274X return corridor, IPC-2221 IR budget, Kelvin audit"><code>corridor_power_audit.py</code>：RS-274X 实铜回流走廊、IPC-2221 压降、开尔文防劫持</li>
+            <li data-zh="<code>sch_links_guard.py</code>：声明式 <code>links</code> 与 CC/VBUS/XTAL 拓扑防呆；尺子 14→19 模式" data-en="<code>sch_links_guard.py</code>: declarative <code>links</code> &amp; CC/VBUS/XTAL guards; ruler 14→19 modes"><code>sch_links_guard.py</code>：声明式 <code>links</code> 与 CC/VBUS/XTAL 拓扑防呆；尺子 14→19 模式</li>
+          </ul>
+        </article>
       </div>
     </div>
   </section>
@@ -480,41 +500,35 @@ tbody tr:last-child td { border-bottom: none; }
   <section id="palette" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">03 / PALETTE &amp; GUARDED POUR</div>
-        <h2 class="sec-title" data-zh="Candis-ESP32S31 克制 2D 网络配色与护栏外层铺铜" data-en="Candis-ESP32S31 Restrained Net Palette &amp; Guarded Outer Pour">Candis-ESP32S31 克制 2D 网络配色与护栏外层铺铜</h2>
-        <p class="sec-desc" data-zh="摒弃花哨满屏荧光色：GND.specialColor = null 保留原生红蓝铜皮质感，全板仅突出不超过 4 类关键电气网络，配合护栏外层 GND 铺铜实现商业级可读性。" data-en="No rainbow canvas: GND.specialColor = null preserves native red/blue copper contrast while highlighting at most 4 critical net classes alongside guarded outer GND pour.">摒弃花哨满屏荧光色：GND.specialColor = null 保留原生红蓝铜皮质感，全板仅突出不超过 4 类关键电气网络，配合护栏外层 GND 铺铜实现商业级可读性。</p>
+        <div class="sec-num">03 / PALETTE, POUR &amp; 3D STANDARDIZATION</div>
+        <h2 class="sec-title" data-zh="Candis 纯净红铜 2 色标准、护栏铺铜与 100% 3D 标准化" data-en="Candis Pure Red-Copper 2-Color Palette, Guarded Pour &amp; 100% 3D">Candis 纯净红铜 2 色标准、护栏铺铜与 100% 3D 标准化</h2>
+        <p class="sec-desc" data-zh="摒弃黄/青/橙大块色斑：GND 与功率 FILL 铜皮均保持原生红/蓝铜质感（specialColor = null），全板仅突出高速差分与 50Ω RF 两类关键走线，并强制 100% 阻容感绑定官方 3D 实体。" data-en="No rainbow patches: GND and power FILL blocks keep native red/blue copper (specialColor = null); only HS diff pairs and 50Ω RF traces are highlighted, paired with 100% official passive 3D solids.">摒弃黄/青/橙大块色斑：GND 与功率 FILL 铜皮均保持原生红/蓝铜质感（specialColor = null），全板仅突出高速差分与 50Ω RF 两类关键走线，并强制 100% 阻容感绑定官方 3D 实体。</p>
       </div>
       <div class="split-2">
         <div class="panel">
-          <h3 style="margin:0 0 6px;color:var(--ink);font-size:16px;" data-zh="2D 网络配色标准（全板 &lt;= 4 类突出）" data-en="2D Net Color Standard (&lt;= 4 Highlight Classes)">2D 网络配色标准（全板 &lt;= 4 类突出）</h3>
-          <p style="margin:0;font-size:13px;color:var(--ink-muted);" data-zh="GND 网络保持 specialColor = null，避免青绿满屏淹没高速线与功率铜块。" data-en="GND keeps specialColor = null so outer copper remains legible against critical nets.">GND 网络保持 <code>specialColor = null</code>，避免青绿满屏淹没高速线与功率铜块。</p>
+          <h3 style="margin:0 0 6px;color:var(--ink);font-size:16px;" data-zh="Wave 7.7 纯净红铜 2 色高亮标准" data-en="Wave 7.7 Pure Red-Copper 2-Color Standard">Wave 7.7 纯净红铜 2 色高亮标准</h3>
+          <p style="margin:0;font-size:13px;color:var(--ink-muted);" data-zh="GND 与功率 FILL 均保持 specialColor = null，让红铜底板与关键高速/射频线层次分明。" data-en="GND and power FILL keep specialColor = null so outer copper remains legible against HS/RF traces.">GND 与功率 FILL 均保持 <code>specialColor = null</code>，让红铜底板与关键高速/射频线层次分明。</p>
           <div class="swatch-list">
             <div class="swatch-row">
               <span class="swatch-chip" style="background:#CC1F1A;"></span>
               <span class="swatch-hex">null</span>
-              <span class="swatch-role" data-zh="GND（保持原生红/蓝铜皮，不染色）" data-en="GND (native red/blue copper, uncolored)">GND（保持原生红/蓝铜皮，不染色）</span>
+              <span class="swatch-role" data-zh="GND 与功率 FILL 铜皮（保持原生红/蓝铜皮）" data-en="GND &amp; power FILL blocks (native red/blue copper)">GND 与功率 FILL 铜皮（保持原生红/蓝铜皮）</span>
             </div>
             <div class="swatch-row">
               <span class="swatch-chip" style="background:#00FF00;"></span>
               <span class="swatch-hex">#00FF00</span>
-              <span class="swatch-role" data-zh="高速差分 / 反馈开尔文采样线" data-en="High-speed differential / Kelvin feedback sense">高速差分 / 反馈开尔文采样线</span>
+              <span class="swatch-role" data-zh="高速差分对（USB / MIPI / ETH 等）" data-en="High-speed differential pairs (USB / MIPI / ETH)">高速差分对（USB / MIPI / ETH 等）</span>
             </div>
             <div class="swatch-row">
               <span class="swatch-chip" style="background:#FFFF00;"></span>
               <span class="swatch-hex">#FFFF00</span>
-              <span class="swatch-role" data-zh="射频 50Ω 微带 / Buck SW 开关节点" data-en="50Ω RF feed / Buck SW switching node">射频 50Ω 微带 / Buck SW 开关节点</span>
-            </div>
-            <div class="swatch-row">
-              <span class="swatch-chip" style="background:#FF9900;"></span>
-              <span class="swatch-hex">#FF9900</span>
-              <span class="swatch-role" data-zh="主功率电源轨与大电流铜块" data-en="Primary power rails &amp; high-current copper">主功率电源轨与大电流铜块</span>
-            </div>
-            <div class="swatch-row">
-              <span class="swatch-chip" style="background:#00D4FF;"></span>
-              <span class="swatch-hex">#00D4FF</span>
-              <span class="swatch-role" data-zh="3V3 逻辑供电轨" data-en="3V3 logic supply rail">3V3 逻辑供电轨</span>
+              <span class="swatch-role" data-zh="50Ω RF 天线馈线与 π 匹配走线" data-en="50Ω RF feeds &amp; π-matching traces">50Ω RF 天线馈线与 π 匹配走线</span>
             </div>
           </div>
+          <figure class="figure-box" style="margin:14px 0 0;" id="ba3d-figure" role="button" tabindex="0" aria-label="Zoom 3D before/after comparison">
+            <img src="assets/showcase_v78/titanedge_before_after_3d.jpg" alt="TitanEdge Wave 7.7 3D standardization before vs after">
+            <figcaption class="figure-cap" data-zh="TitanEdge-S31-4G-NFC v1 — 抛光前后对比（32.9% 缺 163 模型 → 243/243 100% 真实 3D、S4=0、3× 光学 Mark、0-DRC）。点击放大。" data-en="TitanEdge-S31-4G-NFC v1 — Before vs After Wave 7.7 polish (32.9% missing 163 solids → 243/243 100% 3D, S4=0, 3× fiducials, 0-DRC). Click to zoom.">TitanEdge-S31-4G-NFC v1 — 抛光前后对比（32.9% 缺 163 模型 → 243/243 100% 真实 3D、S4=0、3× 光学 Mark、0-DRC）。点击放大。</figcaption>
+          </figure>
         </div>
         <figure class="figure-box" style="margin:0;" id="pour-figure" role="button" tabindex="0" aria-label="Zoom guarded pour diagram">
           <img src="assets/showcase_v761/esp32p4_guarded_pour.jpg" alt="ESP32-P4+C6 L1 guarded outer GND pour">
@@ -538,11 +552,11 @@ tbody tr:last-child td { border-bottom: none; }
         </div>
         <div class="pipe-card">
           <h3 data-zh="真尺 · 确定性 CAD 制图尺子" data-en="Ruler · Deterministic CAD Geometry">真尺 · 确定性 CAD 制图尺子</h3>
-          <p data-zh="原理图侧 sch-compose 0-Token 紧凑模块化排布；PCB 侧 pcb-ruler 14 模式（place_array / place_relative / via_pockets / qfn_escape / diff_bundle / bus_river / power_fanout / via_fence / prune_redundant / gloss），严禁黑盒寻路。" data-en="Schematic sch-compose for 0-token modular frames; 14-mode pcb-ruler (place_array, place_relative, via_pockets, qfn_escape, diff_bundle, bus_river, power_fanout, via_fence, prune_redundant, gloss) with zero black-box routing.">原理图侧 <code>sch-compose</code> 0-Token 紧凑模块化排布；PCB 侧 <code>pcb-ruler</code> 14 模式（<code>place_array</code> / <code>place_relative</code> / <code>via_pockets</code> / <code>qfn_escape</code> / <code>diff_bundle</code> / <code>bus_river</code> / <code>power_fanout</code> / <code>via_fence</code> / <code>prune_redundant</code> / <code>gloss</code>），严禁黑盒寻路。</p>
+          <p data-zh="原理图侧 sch-compose 0-Token 紧凑模块化排布（支持声明式 links）；PCB 侧 pcb-ruler 19 模式（含 Wave 7.8 rounded45_pair / round_tune / check_channels / near_fanout / return_stitch + place_array / place_relative / via_pockets / qfn_escape / diff_bundle / prune_redundant / gloss），严禁黑盒寻路。" data-en="Schematic sch-compose for 0-token modular frames (with declarative links); 19-mode pcb-ruler (Wave 7.8 rounded45_pair, round_tune, check_channels, near_fanout, return_stitch plus place_array, place_relative, via_pockets, qfn_escape, diff_bundle, prune_redundant, gloss) with zero black-box routing.">原理图侧 <code>sch-compose</code> 0-Token 紧凑模块化排布（支持声明式 <code>links</code>）；PCB 侧 <code>pcb-ruler</code> 19 模式（含 Wave 7.8 <code>rounded45_pair</code> / <code>round_tune</code> / <code>check_channels</code> / <code>near_fanout</code> / <code>return_stitch</code> + <code>place_array</code> / <code>place_relative</code> / <code>via_pockets</code> / <code>qfn_escape</code> / <code>diff_bundle</code> / <code>prune_redundant</code> / <code>gloss</code>），严禁黑盒寻路。</p>
         </div>
         <div class="pipe-card">
           <h3 data-zh="铁闸 · 四重硬门禁闭环" data-en="Gate · 4-Layer Hard Verification">铁闸 · 四重硬门禁闭环</h3>
-          <p data-zh="G_SCH1..19 原理图工艺门禁 → P1..P25 + solderability + shadow PCB 审计 → 可选 Shapely RS-274X/Excellon 实铜矢量 LVS → 嘉立创专业版原生 sch-drc / pcb-drc 重铺铜核验（PASS / FAIL / UNMEASURED 三态退出码 0/1/2）。" data-en="G_SCH1..19 schematic gates → P1..P25 + solderability + shadow PCB audit → optional Shapely RS-274X/Excellon vector copper LVS → native EasyEDA Pro sch-drc / pcb-drc with live pour rebuild (tri-state exit 0/1/2)."><code>G_SCH1..19</code> 原理图工艺门禁 → <code>P1..P25</code> + <code>solderability</code> + <code>shadow</code> PCB 审计 → 可选 Shapely RS-274X/Excellon 实铜矢量 LVS → 嘉立创专业版原生 <code>sch-drc</code> / <code>pcb-drc</code> 重铺铜核验（三态退出码 <code>0/1/2</code>）。</p>
+          <p data-zh="G_SCH1..19 + 拓扑防呆 → P1..P26（--strict-3d）+ 独立 STRING S4 + solderability + 原生清障对齐 → 可选 Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 sch-drc / pcb-drc 重铺铜核验（三态退出码 0/1/2）。" data-en="G_SCH1..19 + topology guards → P1..P26 (--strict-3d) + standalone STRING S4 + solderability + native DRC parity → optional Shapely RS-274X copper LVS &amp; return-corridor projection → native EasyEDA Pro sch-drc / pcb-drc with live pour rebuild (exit 0/1/2)."><code>G_SCH1..19</code> + 拓扑防呆 → <code>P1..P26 (--strict-3d)</code> + 独立 <code>STRING S4</code> + <code>solderability</code> + 原生清障对齐 → 可选 Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 <code>sch-drc</code> / <code>pcb-drc</code> 重铺铜核验（三态退出码 <code>0/1/2</code>）。</p>
         </div>
       </div>
     </div>
@@ -567,6 +581,13 @@ tbody tr:last-child td { border-bottom: none; }
             </tr>
           </thead>
           <tbody>
+            <tr>
+              <td><strong>TitanEdge-S31-4G-NFC 6L</strong></td>
+              <td class="mono num">6L · 86×58mm · 254 件</td>
+              <td><span class="badge badge-pass">双零 + 100% 3D</span></td>
+              <td data-zh="189/189 (100%)、243/243 真实 3D、伴生插件 94 A、原生 pcb_drc 0（126 项）、S4=0、3× Mark、solder=0E/0W、6L LVS PASS（1,093 孔）" data-en="189/189 (100%), 243/243 real 3D, companion plugin 94 A, native pcb_drc 0 (126 rules), S4=0, 3× fiducials, solder=0E/0W, 6L LVS PASS (1,093 drills)">189/189 (100%)、243/243 真实 3D、伴生插件 94 A、原生 pcb_drc 0（126 项）、S4=0、3× Mark、solder=0E/0W、6L LVS PASS（1,093 孔）</td>
+              <td data-zh="沿用 v1 $1N79/$1N80（Buck SW warn）；底面 L4 mirror:false 正读；未打样上电" data-en="Inherits v1 $1N79/$1N80 (Buck SW warn); bottom L4 mirror:false; bring-up pending">沿用 v1 $1N79/$1N80（Buck SW warn）；底面 L4 mirror:false 正读；未打样上电</td>
+            </tr>
             <tr>
               <td><strong>CoreH7-SDRAM-RF 6L</strong></td>
               <td class="mono num">6L · 72×50mm · 116 件</td>
@@ -619,8 +640,8 @@ tbody tr:last-child td { border-bottom: none; }
     <div class="container">
       <div class="sec-head">
         <div class="sec-num">06 / VERIFICATION &amp; DELIVERABLES</div>
-        <h2 class="sec-title" data-zh="Wave 7.6.1 实测门禁与离线可查产物" data-en="Wave 7.6.1 Verification Gates &amp; Offline Deliverables">Wave 7.6.1 实测门禁与离线可查产物</h2>
-        <p class="sec-desc" data-zh="以下测试结果与 Schema 校验均为本轮 Wave 7.6.1 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。" data-en="Test and schema results below are freshly measured on Wave 7.6.1; historical v1.9.0 5-vendor live API logs remain clearly separated.">以下测试结果与 Schema 校验均为本轮 Wave 7.6.1 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。</p>
+        <h2 class="sec-title" data-zh="Wave 7.8 实测门禁与离线可查产物" data-en="Wave 7.8 Verification Gates &amp; Offline Deliverables">Wave 7.8 实测门禁与离线可查产物</h2>
+        <p class="sec-desc" data-zh="以下测试结果与 Schema 校验均为 Wave 7.8（e1a01de）本机与 GitHub Actions 双平台 CI 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。" data-en="Test and schema results below are freshly measured on Wave 7.8 (e1a01de) locally and in dual-OS GitHub Actions CI; historical v1.9.0 5-vendor live API logs remain clearly separated.">以下测试结果与 Schema 校验均为 Wave 7.8（<code>e1a01de</code>）本机与 GitHub Actions 双平台 CI 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。</p>
       </div>
       <div class="table-wrap">
         <table>
@@ -638,14 +659,14 @@ tbody tr:last-child td { border-bottom: none; }
               <td><span class="badge badge-pass">All checks passed!</span></td>
             </tr>
             <tr>
-              <td data-zh="全量单元测试" data-en="Full Pytest Suite">全量单元测试</td>
-              <td class="mono">pytest -q</td>
-              <td><span class="badge badge-pass num" id="pytest-badge">669 passed · 2 skipped · 0 failed</span></td>
+              <td data-zh="全量单元测试（CI 双平台）" data-en="Full Pytest Suite (Dual-OS CI)">全量单元测试（CI 双平台）</td>
+              <td class="mono">pytest -q (Ubuntu &amp; Windows CI)</td>
+              <td><span class="badge badge-pass num" id="pytest-badge">735 passed · 7 skipped · 0 failed</span></td>
             </tr>
             <tr>
               <td data-zh="无自动求解器 MCP 契约" data-en="Deterministic MCP Contract">无自动求解器 MCP 契约</td>
               <td class="mono">multi_model_bench.py --mode deterministic-mcp</td>
-              <td><span class="badge badge-pass num">6 / 6 PASS · 47 tools @ bb43ad1</span></td>
+              <td><span class="badge badge-pass num">6 / 6 PASS · 47 tools @ Wave 7.8</span></td>
             </tr>
             <tr>
               <td data-zh="MCP 工具冻结与三端 Schema" data-en="MCP Freeze &amp; Schemas">MCP 工具冻结与三端 Schema</td>
@@ -653,9 +674,14 @@ tbody tr:last-child td { border-bottom: none; }
               <td><span class="badge badge-pass num">47 / 47 / 47 · 0 violations</span></td>
             </tr>
             <tr>
+              <td data-zh="官方 eprj3 校验与 DFM" data-en="Official eprj3 &amp; DFM">官方 eprj3 校验与 DFM</td>
+              <td class="mono">vendor/easyeda-eprj3 npm test</td>
+              <td><span class="badge badge-pass num">smoke 153/153 · dfm 90/90</span></td>
+            </tr>
+            <tr>
               <td data-zh="9 块开源标杆板零回归" data-en="9 Golden Calibration Boards">9 块开源标杆板零回归</td>
-              <td class="mono">Wave 7.6.1 vs 58d0394</td>
-              <td><span class="badge badge-pass num">9 / 9 · delta = +0 · sp=0E · sh=0</span></td>
+              <td class="mono">Wave 7.6.1+ golden baseline</td>
+              <td><span class="badge badge-pass num">9 / 9 · delta = +0 · 5/5 100% 3D</span></td>
             </tr>
             <tr>
               <td data-zh="历史五厂商真实 API 基线" data-en="Historical 5-Vendor Live API">历史五厂商真实 API 基线</td>
@@ -677,7 +703,7 @@ tbody tr:last-child td { border-bottom: none; }
         </a>
         <a class="deliver-card" href="showcase_manifest.json" target="_blank" rel="noopener">
           <div class="mono">showcase_manifest.json</div>
-          <p data-zh="Wave 7.6.1 四板指标、资产字节数与门禁元数据 JSON 清单" data-en="Wave 7.6.1 JSON manifest with 4-board metrics, asset sizes, and gate metadata">Wave 7.6.1 四板指标、资产字节数与门禁元数据 JSON 清单</p>
+          <p data-zh="Wave 7.8 五板指标、24 图字节数与门禁元数据 JSON 清单" data-en="Wave 7.8 JSON manifest with 5-board metrics, 24-asset sizes, and gate metadata">Wave 7.8 五板指标、24 图字节数与门禁元数据 JSON 清单</p>
         </a>
       </div>
     </div>
@@ -686,7 +712,7 @@ tbody tr:last-child td { border-bottom: none; }
 
 <footer class="footer">
   <div class="container footer-inner">
-    <span>agent-eda-flow · Wave 7.6.1 (v2.0.0) · MIT License · #嘉立创EDA AI生态热身赛</span>
+    <span>agent-eda-flow · Wave 7.8 (v2.0.0) · MIT License · #嘉立创EDA AI生态热身赛</span>
     <span>
       <a href="https://github.com/linxi27667/agent-eda-flow" target="_blank" rel="noopener">github.com/linxi27667/agent-eda-flow</a>
       ·
@@ -707,6 +733,33 @@ tbody tr:last-child td { border-bottom: none; }
 
 <script>
 const BOARDS = [
+  {
+    slug: "titanedge-s31-4g-nfc-6l",
+    title: "TitanEdge-S31-4G-NFC 6L",
+    subtitle_zh: "ESP32-S31 + 4G/GNSS + NFC + 百兆网口旗舰板（100% 3D · 0-DRC）",
+    subtitle_en: "ESP32-S31 + 4G/GNSS + NFC + 100M ETH Flagship (100% 3D · 0-DRC)",
+    specs: [
+      { k_zh: "尺寸 / 叠层", k_en: "Size / Stackup", v: "86×58 mm · JLC06161H-3313" },
+      { k_zh: "器件 / 网络", k_en: "Parts / Nets", v: "254 解析件 · 189/189 全通", v_en: "254 parsed · 189/189 routed" },
+      { k_zh: "3D 标准化", k_en: "3D Coverage", v: "243/243 (100%) · 3× Mark", cls: "ok" },
+      { k_zh: "原生 DRC / 插件", k_en: "Native DRC / Plugin", v: "0 违规 (126 项) · 94 A", v_en: "0 err (126 rules) · 94 A", cls: "ok" },
+      { k_zh: "丝印 / 可焊性", k_en: "Silk / Solderability", v: "S4=0 · sp 0E/0W · sh 0", cls: "ok" },
+      { k_zh: "6L 实铜 LVS / 3D", k_en: "6L LVS / 3D", v: "PASS (1,093 孔) · VERIFIED", v_en: "PASS (1,093 drills) · VERIFIED", cls: "ok" }
+    ],
+    note_zh: "Wave 7.7 原地外科手术抛光定稿：169 颗阻容感绑定官方 3D 实体、Candis 纯红铜 2 色配色、19 组独立功能 STRING S4=0、3× 光学 Mark；伴生插件 v4.0 体检 94 A，EasyEDA Pro V4.1.128 原生 126 项 DRC 零违规。",
+    note_en: "Wave 7.7 surgical polish final: 169 passives bound to official 3D solids, Candis pure red-copper 2-color palette, 19 standalone STRING groups S4=0, 3× fiducials; companion plugin v4.0 scores 94 A, native 126-rule DRC = 0.",
+    boundary_zh: "诚实边界：沿用 v1 两处 Buck SW 自动网名 $1N79 / $1N80（P26 warn，不影响 LVS）；背面 L4 6 组独立丝印设 mirror:false 保证 WebGPU 3D 正读；尚未实体打样上电。",
+    boundary_en: "Boundary: Inherits v1 Buck SW net names $1N79 / $1N80 (P26 warn only, LVS unaffected); 6 bottom L4 strings use mirror:false for forward-readable WebGPU 3D; bring-up pending.",
+    views: [
+      { id: "iso", zh: "3D 斜视", en: "3D Iso", src: "assets/showcase_v78/titanedge_3d_iso.jpg", meta: "1400×993 · 211.9 KB" },
+      { id: "top", zh: "3D 顶视", en: "3D Top", src: "assets/showcase_v78/titanedge_3d_top.jpg", meta: "1400×836 · 295.8 KB" },
+      { id: "bottom", zh: "3D 底视", en: "3D Bottom", src: "assets/showcase_v78/titanedge_3d_bottom.jpg", meta: "1400×898 · 241.6 KB" },
+      { id: "2d", zh: "2D 红铜", en: "2D Copper", src: "assets/showcase_v78/titanedge_2d.jpg", meta: "1109×915 · 324.4 KB" },
+      { id: "before_after", zh: "3D 对比", en: "3D Before/After", src: "assets/showcase_v78/titanedge_before_after_3d.jpg", meta: "1400×960 · 339.1 KB" },
+      { id: "native_0drc", zh: "原生 0-DRC", en: "Native 0-DRC", src: "assets/showcase_v78/titanedge_native_0drc.jpg", meta: "1200×1302 · 327.1 KB" },
+      { id: "plugin_94a", zh: "插件 94 A", en: "Plugin 94 A", src: "assets/showcase_v78/titanedge_plugin_94a.jpg", meta: "1200×1302 · 324.3 KB" }
+    ]
+  },
   {
     slug: "coreh7-sdram-rf-6l",
     title: "CoreH7-SDRAM-RF 6L",
@@ -897,6 +950,12 @@ document.getElementById("stage-canvas").onclick = () => {
 };
 document.getElementById("stage-canvas").onkeydown = (e) => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); document.getElementById("stage-canvas").click(); }
+};
+document.getElementById("ba3d-figure").onclick = () => {
+  openLightbox(
+    "assets/showcase_v78/titanedge_before_after_3d.jpg",
+    lang === "zh" ? "TitanEdge-S31-4G-NFC v1 · Wave 7.7 3D 标准化与丝印前后对比" : "TitanEdge-S31-4G-NFC v1 · Wave 7.7 3D Standardization Before vs After"
+  );
 };
 document.getElementById("pour-figure").onclick = () => {
   openLightbox(

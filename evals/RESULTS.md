@@ -1,14 +1,14 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
-> **版本口径说明（2026-12-30 对齐 `Wave 7.6.1` · `bb43ad1`）**：
-> - **现行 `Wave 7.6.1`（`47` 现役 MCP 工具，无自动求解器，`benchmark_version = 2.0.0`）**：
+> **版本口径说明（对齐 `Wave 7.8` · `e1a01de`）**：
+> - **现行 `Wave 7.8`（`47` 现役 MCP 工具 · `19` 模式尺子，无自动求解器，`benchmark_version = 2.0.0`）**：
 >   - `ruff check src tests evals scripts`：**`All checks passed!`**
 >   - `validate-schemas`（OpenAI / Anthropic / Gemini）：**`47/47/47` · `0` violations**
->   - `pytest -q`：**`669 passed, 2 skipped, 0 failed`**（`671` total）
-  - `deterministic-mcp`（6 项无自动求解器契约）：**`6/6 PASS`**（`47` tools @ `bb43ad1`）
->   - **9/9 开源标杆板 Wave 7.6.1 回归**：对比 `58d0394` 全部 **`delta = +0`**（`solderability_errors = 0`，`tall_connector_solder_shadow = 0`）
+>   - `pytest -q`（GitHub Actions `Ubuntu + Windows` CI `52969559788`）：**`735 passed, 7 skipped, 0 failed`**（`742` total）
+>   - `deterministic-mcp`（6 项无自动求解器契约）：**`6/6 PASS`**（`47` tools @ `Wave 7.8`）
+>   - **9/9 开源标杆板回归校准**：对比基线 **`delta = +0`**（5/5 满 3D 板 `100.0%`，`solderability_errors = 0`，`tall_connector_solder_shadow = 0`）
 >   - 离线契约任务卡详见 [`evals/tasks.json`](tasks.json)（无自动求解器 6 项标准卡）。
-> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 7.6.1` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
+> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 7.8` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
 
 > 严格遵守赛事评审规则：仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
 
@@ -58,4 +58,4 @@ uv run python evals/multi_model_bench.py --vendor-preset gemini    --model gemin
 ## 四、无人工介入真机端到端全链路闭环实测（历史 `v1.9.0`）
 
 - **测试对象**：`deepseek-v4.1-flash`（`openai` 兼容 SSE 流式 MCP 调度）自主从零设计 4 层工业 Mini-PLC 控制板 `DS_V41_MiniPLC_v190_ZeroDRC`（`STM32H750VBT6`、`24V->5V->3.3V`、隔离 `RS485`、`24V` 光耦 `DI` 与高边 `DO`），在 **25 轮**工具调用内完成 `3` 页 `74` 器件原理图、`89/89` 布通、原生 `sch-drc`/`pcb-drc` 0 违规及四源光绘 `PASS`。
-- 现行 **`Wave 7.6.1`** 的 4 块更高复杂度真机实板验证（`CoreH7-SDRAM-RF 6L`、`ESP32-P4+C6 Media 6L v3`、`PocketEdge-S3-Mini v2 candis`、`MiniPSU-PD65 4L`）见根 [`README.md`](../README.md) 与 [`ACCEPTANCE.md`](../ACCEPTANCE.md)。
+- 现行 **`Wave 7.8`** 的 5 块更高复杂度真机实板验证（`TitanEdge-S31-4G-NFC 6L`、`CoreH7-SDRAM-RF 6L`、`ESP32-P4+C6 Media 6L v3`、`PocketEdge-S3-Mini v2 candis`、`MiniPSU-PD65 4L`）见根 [`README.md`](../README.md) 与 [`ACCEPTANCE.md`](../ACCEPTANCE.md)。

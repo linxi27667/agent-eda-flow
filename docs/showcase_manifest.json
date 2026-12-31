@@ -1,10 +1,12 @@
 {
   "ok": true,
-  "generator": "agent-eda-flow v2.0.0 (Wave 7.6.1)",
-  "milestone": "Wave 7.6.1",
+  "generator": "agent-eda-flow v2.0.0 (Wave 7.8)",
+  "milestone": "Wave 7.8",
+  "commit": "e1a01de",
   "protocol_version": "2.0.0",
   "companion_extension_version": "4.0.0",
   "mcp_tools": 47,
+  "pcb_ruler_modes": 19,
   "schema_validation": {
     "openai": 47,
     "anthropic": 47,
@@ -19,17 +21,56 @@
     "solder_shadow_warnings": 0
   },
   "palette_standard": {
-    "source": "Candis-ESP32S31",
+    "source": "Candis-ESP32S31 (Wave 7.7 Pure Red-Copper)",
     "gnd_special_color": null,
-    "max_highlight_classes": 4,
+    "power_fill_special_color": null,
+    "max_highlight_classes": 2,
     "classes": [
-      { "hex": "#00FF00", "role_zh": "高速差分 / 开尔文采样", "role_en": "High-Speed Diff / Kelvin Sense" },
-      { "hex": "#FFFF00", "role_zh": "射频微带 / 开关 SW 节点", "role_en": "RF Feed / Buck SW Node" },
-      { "hex": "#FF9900", "role_zh": "主功率电源轨", "role_en": "Primary Power Rails" },
-      { "hex": "#00D4FF", "role_zh": "3V3 逻辑供电轨", "role_en": "3V3 Logic Rail" }
+      { "hex": "#00FF00", "role_zh": "高速差分对（USB / MIPI / ETH 等）", "role_en": "High-Speed Differential Pairs (USB / MIPI / ETH)" },
+      { "hex": "#FFFF00", "role_zh": "50Ω RF 天线馈线与 π 匹配", "role_en": "50Ω RF Feeds & π-Matching Traces" }
     ]
   },
   "boards": [
+    {
+      "slug": "titanedge-s31-4g-nfc-6l",
+      "title": "TitanEdge-S31-4G-NFC 6L",
+      "subtitle_zh": "ESP32-S31 + EG800AK 4G/GNSS + PN532 NFC + 百兆网口旗舰板（100% 3D · 0-DRC）",
+      "subtitle_en": "ESP32-S31 + EG800AK 4G/GNSS + PN532 NFC + 100M ETH Flagship (100% 3D · 0-DRC)",
+      "mcu": "ESP32-S31NRV16 + EG800AK + PN532",
+      "stackup": "JLC06161H-3313",
+      "layers": 6,
+      "board_mm": [86.0, 58.0],
+      "components": 254,
+      "components_bom_3d": "243/243 (100.0%)",
+      "nets_routed": "189/189 (100%)",
+      "tracks": 3276,
+      "vias": 1027,
+      "gnd_vias": 349,
+      "pours_rebuilt": "6/6",
+      "dead_islands": 0,
+      "native_sch_drc": "0 fatal / 0 err",
+      "native_pcb_drc": "0 (126 rules)",
+      "companion_score": "94 A",
+      "s4_silkscreen": 0,
+      "fiducials": 3,
+      "solderability": "0E / 0W",
+      "solder_shadow": 0,
+      "lvs_status": "PASS (6L RS-274X, lvs_error=0, 1,093 drills, Gerber 962.9 KB)",
+      "review_3d": "VERIFIED",
+      "highlights_zh": "Wave 7.7 原地外科手术抛光定稿：169 颗阻容感全绑官方 3D（243/243 = 100% 零裸焊盘）、Candis 纯红铜 2 色配色、19 组独立功能 STRING 丝印 S4=0、3× 不对称 Ø1.0 mm 光学 Mark；伴生插件 v4.0 体检 94 A、EasyEDA Pro V4.1.128 原生 126 项 DRC 零违规、Shapely 2.2.0 6L 实铜 LVS PASS。",
+      "highlights_en": "Wave 7.7 surgical polish final: 169 passives bound to official 3D solids (243/243 = 100% zero bare pads), Candis pure red-copper 2-color palette, 19 standalone STRING silkscreen groups S4=0, 3× asymmetric Ø1.0 mm fiducials; companion plugin v4.0 scores 94 A, native EasyEDA Pro V4.1.128 126-rule DRC = 0, Shapely 2.2.0 6L RS-274X LVS PASS.",
+      "boundary_zh": "诚实边界：沿用 v1 的两处自动网名 $1N79 / $1N80（Buck SW 节点，P26 记 warn 不影响 LVS）；背面 L4 6 组独立丝印设 mirror:false 保证 WebGPU 3D 正读；尚未实体打样上电验证。",
+      "boundary_en": "Honest boundary: inherits two v1 auto net names $1N79 / $1N80 (Buck SW nodes, P26 warn only, LVS unaffected); 6 bottom L4 standalone silkscreen strings use mirror:false for forward-readable WebGPU 3D; physical fab bring-up pending.",
+      "views": [
+        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v78/titanedge_3d_iso.jpg", "bytes": 216951, "human": "211.9 KB", "w": 1400, "h": 993 },
+        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v78/titanedge_3d_top.jpg", "bytes": 302901, "human": "295.8 KB", "w": 1400, "h": 836 },
+        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v78/titanedge_3d_bottom.jpg", "bytes": 247410, "human": "241.6 KB", "w": 1400, "h": 898 },
+        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v78/titanedge_2d.jpg", "bytes": 332212, "human": "324.4 KB", "w": 1109, "h": 915 },
+        { "id": "before_after", "label_zh": "3D 对比", "label_en": "3D Before/After", "rel": "assets/showcase_v78/titanedge_before_after_3d.jpg", "bytes": 347266, "human": "339.1 KB", "w": 1400, "h": 960 },
+        { "id": "native_0drc", "label_zh": "原生 0-DRC", "label_en": "Native 0-DRC", "rel": "assets/showcase_v78/titanedge_native_0drc.jpg", "bytes": 334955, "human": "327.1 KB", "w": 1200, "h": 1302 },
+        { "id": "plugin_94a", "label_zh": "插件 94 A", "label_en": "Plugin 94 A", "rel": "assets/showcase_v78/titanedge_plugin_94a.jpg", "bytes": 332118, "human": "324.3 KB", "w": 1200, "h": 1302 }
+      ]
+    },
     {
       "slug": "coreh7-sdram-rf-6l",
       "title": "CoreH7-SDRAM-RF 6L",
@@ -119,8 +160,8 @@
       "solder_shadow": 0,
       "lvs_status": "PASS (lvs_error_count=0, 88/88, 6/6 Cu, 329 drills)",
       "review_3d": "VERIFIED",
-      "highlights_zh": "含 57 颗 0201 器件；2.4GHz 陶瓷天线 + IPEX ±135° Y 型切换、全 6 层净空双排地孔围栏；Candis 克制 4 色（GND=null，16 条关键网高亮）。",
-      "highlights_en": "Includes 57×0201 passives; 2.4GHz ceramic antenna + IPEX ±135° Y-switch with full 6L keepout & perimeter GND via fence; Candis 4-color palette (GND=null, 16 key nets).",
+      "highlights_zh": "含 57 颗 0201 器件；2.4GHz 陶瓷天线 + IPEX ±135° Y 型切换、全 6 层净空双排地孔围栏；Candis 克制配色（GND=null）。",
+      "highlights_en": "Includes 57×0201 passives; 2.4GHz ceramic antenna + IPEX ±135° Y-switch with full 6L keepout & perimeter GND via fence; Candis palette (GND=null).",
       "boundary_zh": "离线 eprj3 提示 38 个故意未标 NC 的悬空引脚与 FILL_VBUS_PROT_IN_L1 说明；真机原生双零与 6L 实铜 LVS 均 0 错误。",
       "boundary_en": "Offline eprj3 flags 38 intentionally unmarked NC pins and a FILL_VBUS_PROT_IN_L1 note; native dual-zero DRC and 6L copper LVS report 0 errors.",
       "views": [
@@ -182,8 +223,8 @@
       "summary_en": "Ongoing (NOT claimed complete): 47-sheet A3 / 1,497 parts / 6,032 pins s13_modular_verified schematic (0 err / 0 dangling, G_SCH18 282→0, loops 18→0); 12L PCB Stage 3A 683/1,010 nets, 14/14 pours, Clearance=0, 67/67 diff P18 green; Stage 3B 688/1,010 (-372 collar vias, 16/16 pours, ARTWORK_SHORT=0); remaining 327/322 nets gated by through-via ceiling."
     }
   ],
-  "assets_total_files": 17,
-  "assets_total_bytes": 4608374,
+  "assets_total_files": 24,
+  "assets_total_bytes": 6722187,
   "max_single_asset_bytes": 356511,
   "all_assets_under_350kb": true
 }
