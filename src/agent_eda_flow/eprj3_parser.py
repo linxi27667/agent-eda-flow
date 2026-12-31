@@ -79,6 +79,9 @@ class PcbComponent:
     silk_source: str = "pad"
     body_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
     silk_segments: list[tuple[float, float, float, float]] = field(default_factory=list)
+    model_3d: str = ""
+    model_3d_title: str = ""
+    model_3d_transform: str = ""
 
 
 @dataclass
@@ -919,12 +922,19 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         body_pts_l50: list[tuple[float, float]] = []
         silk_pts_l34: list[tuple[float, float]] = []
         silk_segs_l34: list[list[tuple[float, float]]] = []
+        fp_attrs_3d: dict[str, str] = {}
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
                 title = str(body.get("title") or "")
             elif rtype == "CANVAS":
                 origin_x = float(body.get("originX") or 0.0)
                 origin_y = float(body.get("originY") or 0.0)
+            elif rtype == "ATTR":
+                ak_fp = str(body.get("key") or "")
+                if ak_fp in {"3D Model", "3D Model Title", "3D Model Transform"}:
+                    av_fp = body.get("value")
+                    if av_fp is not None and str(av_fp).strip():
+                        fp_attrs_3d[ak_fp] = str(av_fp).strip()
             elif rtype == "PAD":
                 dp = body.get("defaultPad") or {}
                 hole = body.get("hole") or {}
@@ -1124,6 +1134,9 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             "body_pts_l50": body_pts_l50,
             "silk_pts_l34": silk_pts_l34,
             "silk_segs_l34": silk_segs_l34,
+            "model_3d": fp_attrs_3d.get("3D Model", ""),
+            "model_3d_title": fp_attrs_3d.get("3D Model Title", ""),
+            "model_3d_transform": fp_attrs_3d.get("3D Model Transform", ""),
         }
     return fp_map
 
@@ -1793,6 +1806,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 "body_pts_l50": [],
                 "silk_pts_l34": [],
                 "silk_segs_l34": [],
+                "model_3d": "",
+                "model_3d_title": "",
+                "model_3d_transform": "",
             },
         )
 
@@ -1999,6 +2015,24 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         val = ca.get("Value") or ca.get("Name") or dev_meta.get("Value", "")
         bom_raw = (ca.get("Add into BOM") or dev_meta.get("Add into BOM") or "yes").strip().lower()
         add_bom = bom_raw not in {"no", "false", "0"}
+        model_3d = (
+            ca.get("3D Model")
+            or dev_meta.get("3D Model")
+            or fp_info.get("model_3d")
+            or ""
+        ).strip()
+        model_3d_title = (
+            ca.get("3D Model Title")
+            or dev_meta.get("3D Model Title")
+            or fp_info.get("model_3d_title")
+            or ""
+        ).strip()
+        model_3d_transform = (
+            ca.get("3D Model Transform")
+            or dev_meta.get("3D Model Transform")
+            or fp_info.get("model_3d_transform")
+            or ""
+        ).strip()
 
         components[des] = PcbComponent(
             comp_id=cid,
@@ -2012,6 +2046,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             lcsc=lcsc,
             value=val,
             add_into_bom=add_bom,
+            model_3d=model_3d,
+            model_3d_title=model_3d_title,
+            model_3d_transform=model_3d_transform,
             pads=transformed_pads,
             bbox=points_bbox(extent_pts),
             pad_bbox=pad_bbox_val,

@@ -11,9 +11,9 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
-[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.6.1-0E6B47.svg)](#wave-75--761-milestones)
+[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.7-0E6B47.svg)](#wave-75--77-milestones)
 
-**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.6.1`** · `47` active MCP tools + `.eext v4.0.0`):**
+**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.7`** · `47` active MCP tools + `.eext v4.0.0`):**
 
 - **12 Legacy Auto-Solvers Physically Removed (`v7.0`, `-70,820` lines)**: `pcb-place`, `pcb-route`, and `auto-layout` always exit `2` with guidance toward explicit Agent-authored commands (`signal`, `sch-compose`, `draw-sch`, `pcb-ruler`, `draw-pcb`).
 - **Zero Runtime Dependencies**: `dependencies = []` in `pyproject.toml`; pure Python 3.11+ reads and writes V4 `.eprj3` / `.epro2` in `<0.5s`. `lceda-pro` Desktop CLI is used exclusively for `SYS_LIB` pin inspection, pour rebuild, WebGPU 3D / 2D capture, native DRC, and Gerber/BOM/CPL export (never auto-place / auto-route).
@@ -21,7 +21,7 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 
 ---
 
-## Wave 7.5 → 7.6.1 Milestones
+## Wave 7.5 → 7.7 Milestones
 
 | Milestone | Key Engineering Upgrade | Verification |
 | :--- | :--- | :--- |
@@ -29,10 +29,11 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 | **`Wave 7.5.1`** (`a29ff7b`) | Native WebGPU 4-angle 3D capture (`mil` camera + auto-crop, `review_3d: VERIFIED`); OBB SAT / hollow connector cavity exemption / `L11` closure / `P17` / `P22` calibrated on **9 open-source golden boards** (anchored on `Candis-ESP32S31`); artisan primitives (`via_tented: true`, `fills`, `silk_texts`, `hide_designators`) & `place_relative`. | Zero false positives on hollow cavities; repeatable 3D review. |
 | **`Wave 7.6`** (`58d0394`) | Cross-board deterministic rulers (`via_pockets`, `prune_redundant`, `qfn_escape`) + P4 solder-mask dam guard; `outer_layer_gnd_pour: "guarded"` (18 mil HS diff / 20 mil crystal guards, `PROHIBIT ["COPPER","POUR"]` inheritance, `keep_island: false`); vendored `eprj3` `L010`/`L008`/`D010` fixes; **3-round `<1%` plateau stop-loss iron rule**. | `ESP32-P4+C6` achieves `0` dead / `0` slivers / `0` unstitched. |
 | **`Wave 7.6.1`** (`bb43ad1`) | Dual-side per-pad OBB **`solderability_pad_clearance`** (cross-side `L12` TH ↔ opposite SMD `<6.0 mil` error; exempts ±135° RF Y-switch shared pads) and **`tall_connector_solder_shadow`** (`<8.0 mil` warning). | **9/9 golden boards `delta = +0` zero regression** vs `58d0394` (`sp=0E`, `sh=0`). |
+| **`Wave 7.7`** | **100% passive 3D standardization, `P26`, standalone `STRING` `S4` gate, white-box anti-sticking, two-stage silkscreen flow & `Candis` pure red-copper palette**: `passive-3d.js` binds 13 verified official 3D models (`0201–1206` R/C & `L0201/L0402/L0603`), `--live` prefers `SYS_LIB` passive hydration; new **`P26_PART_STANDARDIZATION_AND_3D`** (`--strict-3d`, BOM fragmentation, `$1N*`/`$2N*` power/switch nets); `S4` now audits standalone `STRING` functional silkscreen (`layer_id in {3,4}`, exempts off-board legends & `JLCJLC*`); `P21` flags white-box touching/sticking (`<2.0 mil`). | 5/5 complete golden boards report **`100.0%` 3D**; native `V4.1.128` WebGPU capture confirms **`8/8` `0402/0603/0805` solids**; `eprj3 153/153 + 90/90`. |
 
-### `Candis-ESP32S31` Restrained 2D Net Palette
+### `Candis-ESP32S31` Pure Red-Copper Dual-Color Palette (`Wave 7.7`)
 
-Keep `GND.specialColor = null` (native red/blue copper preserved) and highlight at most 4 critical net classes board-wide: `#00FF00` diff/Kelvin, `#FFFF00` RF/SW, `#FF9900` primary power, `#00D4FF` 3V3 logic rail.
+Keep `GND` and power `FILL` copper blocks native red copper (`specialColor = null`, no yellow/cyan/orange patches over power copper/pads); highlight ONLY two critical classes board-wide: HS diff pairs (`#00FF00`) and `50Ω` RF traces (`#FFFF00`).
 
 ---
 
@@ -66,7 +67,7 @@ flowchart TD
     S["Start: agent-eda roadmap --path PROJ / eda_workflow_check"] --> P0["Phase 0: 5-Table Freeze, LCSC Pin Hydration & 22-Stackup SI"]
     P0 --> P1["Phase 1: sch-compose / draw-sch / sch-build -> pinmux-check -> sch-audit (G_SCH1..19) -> native sch-drc"]
     P1 --> P2["Phase 2: 14-mode pcb-ruler (place_array / place_relative / via_pockets / qfn_escape / diff_bundle) -> draw-pcb"]
-    P2 --> P3["Phase 3: guarded outer GND pour + ground-stitch + silk -> pcb-audit (P1..P25 + solderability + shadow)"]
+    P2 --> P3["Phase 3: guarded outer GND pour + ground-stitch + Stage C STRING silk -> pcb-audit (P1..P26 --strict-3d)"]
     P3 --> P4["Phase 4: client-verify --pcb-drc --export-fab (3D VERIFIED) -> tapeout-signoff (0/1/2) -> handoff"]
 ```
 
@@ -106,7 +107,7 @@ uv run python scripts/build_extension.py
 # Output: extension/dist/agent-eda-flow-companion-4.0.0.eext
 ```
 
-## Testing & Verification (`Wave 7.6.1`)
+## Testing & Verification (`Wave 7.7`)
 
 ```bash
 (cd vendor/easyeda-eprj3 && npm test)
@@ -115,9 +116,10 @@ uv run pytest -v
 ```
 
 - `ruff check src tests evals scripts`: **`All checks passed!`**
-- `pytest -q`: **`669 passed, 2 skipped, 0 failed`** (`671` total)
-- `validate-schemas`: **`47/47/47` · `0` violations**; `deterministic-mcp`: **`6/6 PASS`** (`47` tools @ `bb43ad1`)
-- Golden calibration: **`9/9` boards `delta = +0` (`sp=0E`, `sh=0`)**
+- `pytest -q`: **`674 passed, 2 skipped, 0 failed`** (`676` total)
+- `vendor/easyeda-eprj3`: `smoke.js` **`153/153`**, `dfm.js` **`90/90`**
+- `validate-schemas`: **`47/47/47` · `0` violations**; `deterministic-mcp`: **`6/6 PASS`** (`47` tools)
+- Golden calibration: 5/5 complete golden boards **`100.0%` 3D**, `+0` new white-box errors across 9/9 boards, native `V4.1.128` 3D **`8/8` `0402/0603/0805` solids**
 
 Part of the `agent-*` automation suite alongside [`agent-mcu-flow`](https://github.com/linxi27667/agent-mcu-flow), [`agent-browser-bridge`](https://github.com/linxi27667/agent-browser-bridge), [`agent-desktop`](https://github.com/linxi27667/agent-desktop), and [`agent-mobile-auto`](https://github.com/linxi27667/agent-mobile-auto).
 

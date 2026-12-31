@@ -210,6 +210,43 @@ def _enrich_geometry(data: dict) -> dict:
     return {**data, "units": units, "parts": out_parts}
 
 
+def _hydrate_passives_for_live(raw: dict) -> int:
+    """When `--live` is explicitly authorized, upgrade LCSC-tagged 2-pin passives (`RES`/`CAP`/`IND`)
+    to `ic` + `lcsc` so EasyEDA Pro `SYS_LIB` places official symbols, footprints, and 3D models."""
+    upgraded = 0
+    std_syms = {"RES", "CAP", "IND"}
+    parts_out = []
+    for p in raw.get("parts") or []:
+        if not isinstance(p, dict):
+            parts_out.append(p)
+            continue
+        lcsc = str(p.get("lcsc") or "").strip().upper()
+        sym = p.get("symbol")
+        pins = p.get("pins") or {}
+        if (
+            not p.get("ic")
+            and not p.get("libraryRef")
+            and p.get("hydrate", True) is not False
+            and not p.get("keepOfflineSymbol")
+            and isinstance(sym, str)
+            and sym.upper() in std_syms
+            and isinstance(pins, dict)
+            and len(pins) == 2
+            and re.fullmatch(r"C\d{4,}", lcsc)
+            and not re.match(r"^C99\d{6,}$", lcsc)
+        ):
+            np = {k: v for k, v in p.items() if k not in {"symbol", "footprint"}}
+            np["ic"] = str(p.get("mpn") or p.get("value") or lcsc)
+            np["lcsc"] = lcsc
+            parts_out.append(np)
+            upgraded += 1
+        else:
+            parts_out.append(p)
+    if upgraded:
+        raw["parts"] = parts_out
+    return upgraded
+
+
 def draw_schematic(
     design: Path,
     out: Path | None = None,
@@ -224,6 +261,8 @@ def draw_schematic(
     raw = json.loads(design.read_text(encoding="utf-8-sig"))
     if not live and any(p.get("ic") or p.get("libraryRef") for p in raw["parts"]):
         raise ValueError("SYS_LIB needs explicit --live permission; no client called")
+    if live:
+        _hydrate_passives_for_live(raw)
     raw.setdefault("name", design.stem)
     for name in (
         raw.get("name"),

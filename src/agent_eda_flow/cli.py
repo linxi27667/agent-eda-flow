@@ -318,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     p_paud.add_argument("--diff-pairs", default=None, help="Optional JSON file listing differential pairs for P18 coupling audit")
     p_paud.add_argument("--timing-groups", default=None, help="Optional JSON file listing high-speed timing_groups for P19 intra/inter-group skew audit")
     p_paud.add_argument("--check-diff-coupling", action="store_true", help="Auto-detect and audit differential-pair coupling even without --plan/--diff-pairs")
+    p_paud.add_argument("--strict-3d", action="store_true", help="Escalate P26 missing 3D model bindings from warning to hard error")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--text", action="store_true", help="Print concise human-readable text report (including prominent P20 craftsmanship metrics) instead of JSON")
     p_paud.add_argument("--json", action="store_true")
@@ -410,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     p_so.add_argument("--stackup-roles", default=None, help="Optional JSON file mapping copper layer_id -> role")
     p_so.add_argument("--diff-pairs", default=None, help="Optional JSON file listing differential pairs")
     p_so.add_argument("--timing-groups", default=None, help="Optional JSON file listing high-speed timing_groups")
+    p_so.add_argument("--strict-3d", action="store_true", help="Escalate P26 missing 3D model bindings from warning to hard error")
     p_so.add_argument("--svg", default=None, help="Optional multi-layer inspection sheet SVG output path")
     p_so.add_argument("--json", action="store_true")
 
@@ -865,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
             diff_pairs=dp_obj,
             timing_groups=tg_obj,
             auto_detect_diff_pairs=bool(args.check_diff_coupling),
+            strict_3d=bool(args.strict_3d),
         )
         if args.include_eprj3_drc and (target.is_dir() or target.suffix.lower() == ".eprj3"):
             edir = target if target.is_dir() else target.parent
@@ -1059,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
             stackup_roles=sr_so,
             diff_pairs=dp_so,
             timing_groups=tg_so,
+            strict_3d=bool(args.strict_3d),
         )
         print(json.dumps(so_res, ensure_ascii=False, indent=2))
         return 0 if so_res["passed"] else 1

@@ -1332,6 +1332,7 @@ def audit_pcb_geometry(
     diff_pairs: list[Any] | None = None,
     timing_groups: list[dict[str, Any]] | None = None,
     auto_detect_diff_pairs: bool = False,
+    strict_3d: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
@@ -3034,6 +3035,11 @@ def audit_pcb_geometry(
     for p24_gate, p24_sev, p24_item, p24_x, p24_y, p24_msg, p24_fix in p24_rep["findings"]:
         add_finding(p24_gate, p24_sev, p24_item, p24_x, p24_y, p24_msg, p24_fix)
 
+    # --- Gate P26: 100% Part 3D Standardization, Passive Package Fragmentation & Anonymous Power Nets (Wave 7.7) ---
+    p26_rep = audit_part_standardization_p26(pcb, strict_3d=strict_3d)
+    for p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix in p26_rep["findings"]:
+        add_finding("P26_PART_STANDARDIZATION_AND_3D", p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix)
+
     from .pcb_metrics import compute_layout_health_profile
 
     layout_health_profile = compute_layout_health_profile(pcb)
@@ -3277,6 +3283,7 @@ def audit_pcb_geometry(
             "board_edge_overhang_p22": p22_rep["summary"],
             "via_body_pad_dfm_p23": p23_rep["summary"],
             "power_and_advisories": p24_rep["summary"],
+            "part_standardization_p26": p26_rep["summary"],
             "layout_health_profile": layout_health_profile,
             "outer_layer_gnd_pour": outer_layer_gnd_pour_summary,
             "hv_nets_detected": sorted(hv_nets),
@@ -3686,6 +3693,7 @@ def audit_placement_dfm_p21(
     silk_overlap_gap_mil: float = 2.0,
     silk_courtyard_warn_mil: float = 2.0,
     silk_courtyard_error_mil: float = 10.0,
+    silk_sticking_gap_mil: float = 2.0,
 ) -> dict[str, Any]:
     """Gate P21: Deterministic 3-Layer IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.5).
 
@@ -3721,6 +3729,7 @@ def audit_placement_dfm_p21(
     silk_gap_lim = float(silk_overlap_gap_mil)
     silk_cy_warn = float(silk_courtyard_warn_mil)
     silk_cy_err = max(silk_cy_warn, float(silk_courtyard_error_mil))
+    silk_stick_lim = float(silk_sticking_gap_mil)
 
     # Precompute pad/body/silk bboxes, rotated OBB corners, and structural/hollow-connector exemptions once
     comp_items_by_side: dict[int, list[tuple[str, Any, tuple[float, float, float, float]]]] = {1: [], 2: []}
@@ -3852,6 +3861,8 @@ def audit_placement_dfm_p21(
     body_over_pad: list[dict[str, Any]] = []
     silk_courtyard_errors: list[dict[str, Any]] = []
     silk_courtyard_warnings: list[dict[str, Any]] = []
+    silk_whitebox_touch_overlaps: list[dict[str, Any]] = []
+    silk_whitebox_sticking: list[dict[str, Any]] = []
     courtyard_errors: list[dict[str, Any]] = []
     courtyard_warnings: list[dict[str, Any]] = []
     tall_connector_solder_shadows: list[dict[str, Any]] = []
@@ -3972,17 +3983,17 @@ def audit_placement_dfm_p21(
                                     }
                                 )
 
-                        # 1c. L3/L4 OBB silkscreen courtyard overlap (> 2 mil ONLY — NEVER add +12 mil!)
+                        # 1c. L3/L4 OBB silkscreen white-box anti-collision & anti-sticking check (NEVER add +12 mil!)
                         g_sk_aabb = _rect_signed_gap(sk1, sk2)
-                        if g_sk_aabb < -silk_cy_warn - 0.05:
+                        if g_sk_aabb < silk_stick_lim - 0.05:
                             g_sk_cy = g_sk_aabb if ortho else convex_poly_signed_distance(sk1_obb, sk2_obb)
-                            if g_sk_cy < -silk_cy_warn - 0.05:
+                            if g_sk_cy < silk_stick_lim - 0.05:
                                 mx = 0.5 * (max(sk1[0], sk2[0]) + min(sk1[2], sk2[2]))
                                 my = 0.5 * (max(sk1[1], sk2[1]) + min(sk1[3], sk2[3]))
                                 rec_sk = {
                                     "refs": [d1, d2],
                                     "layer_id": side_id,
-                                    "overlap_mil": round(-g_sk_cy, 2),
+                                    "overlap_mil": round(max(0.0, -g_sk_cy), 2),
                                     "gap_mil": round(g_sk_cy, 2),
                                     "footprints": [c1.footprint_name, c2.footprint_name],
                                     "x": round(mx, 2),
@@ -3990,8 +4001,12 @@ def audit_placement_dfm_p21(
                                 }
                                 if g_sk_cy < -silk_cy_err - 0.05:
                                     silk_courtyard_errors.append(rec_sk)
-                                else:
+                                elif g_sk_cy < -silk_cy_warn - 0.05:
                                     silk_courtyard_warnings.append(rec_sk)
+                                elif g_sk_cy < -0.05:
+                                    silk_whitebox_touch_overlaps.append(rec_sk)
+                                else:
+                                    silk_whitebox_sticking.append(rec_sk)
                     else:
                         cavity_exempt_pairs += 1
 
@@ -4046,6 +4061,8 @@ def audit_placement_dfm_p21(
     body_over_pad.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     silk_courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     silk_courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    silk_whitebox_touch_overlaps.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    silk_whitebox_sticking.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     tall_connector_solder_shadows.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
@@ -4172,30 +4189,55 @@ def audit_placement_dfm_p21(
                     )
     mh_violations.sort(key=lambda r: (r["gap_to_ring_mil"], r["hole_id"], r["ref"]))
 
-    # 3. `silk_over_silk` (`silk_text_overlap`) & `silk_over_body` (`silk_text_over_other_body`)
+    # 3. `silk_over_silk` / `silk_over_body` for designators + Wave 7.7 standalone `STRING` functional silkscreen audit
+    fab_placeholder_re = re.compile(r"^JLC(?:JLC)+$", re.IGNORECASE)
+    bx1_sk_b, by1_sk_b, bx2_sk_b, by2_sk_b = pcb.board_bbox
     silk_boxes_by_layer: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {3: [], 4: []}
+    string_boxes_by_layer: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {3: [], 4: []}
+    outside_board_legends = 0
     for s in pcb.silk_texts:
-        des = s.text.strip()
-        if des not in pcb.components or s.layer_id not in {3, 4}:
+        txt_s = s.text.strip()
+        if not txt_s or s.layer_id not in {3, 4}:
             continue
         tb = estimate_silk_text_bbox(
             s.x,
             s.y,
-            des,
+            txt_s,
             float(s.font_size or 40.0),
             float(s.angle),
             str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"),
             mirror=bool(s.mirror),
         )
-        silk_boxes_by_layer[int(s.layer_id)].append((des, tb))
+        if txt_s in pcb.components:
+            silk_boxes_by_layer[int(s.layer_id)].append((txt_s, tb))
+            continue
+        if fab_placeholder_re.match(txt_s):
+            continue
+        tcx, tcy = 0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])
+        if not (bx1_sk_b <= tcx <= bx2_sk_b and by1_sk_b <= tcy <= by2_sk_b):
+            outside_board_legends += 1
+            continue
+        string_boxes_by_layer[int(s.layer_id)].append((txt_s, tb))
 
     silk_text_overlap: list[dict[str, Any]] = []
     silk_text_over_other_body: list[dict[str, Any]] = []
+    string_over_pad: list[dict[str, Any]] = []
+    string_over_via: list[dict[str, Any]] = []
+    string_over_silk: list[dict[str, Any]] = []
+    string_over_body: list[dict[str, Any]] = []
     cell_sk = 120.0
+    vias_sk_all = [(v.x, v.y, 0.5 * v.via_d + 1.0) for v in (*pcb.vias, *pcb.footprint_vias)]
+    vgrid_sk: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    for vx_s, vy_s, vr_s in vias_sk_all:
+        for gx in range(int(math.floor((vx_s - vr_s) / cell_sk)), int(math.floor((vx_s + vr_s) / cell_sk)) + 1):
+            for gy in range(int(math.floor((vy_s - vr_s) / cell_sk)), int(math.floor((vy_s + vr_s) / cell_sk)) + 1):
+                vgrid_sk.setdefault((gx, gy), []).append((vx_s, vy_s, vr_s))
+
     for slid in (3, 4):
         sitems = silk_boxes_by_layer[slid]
+        str_items = string_boxes_by_layer[slid]
         copper_lid = 1 if slid == 3 else 2
-        # 3a. Same-layer silk-vs-silk text overlap (spatial grid)
+        # 3a. Same-layer designator silk-vs-silk text overlap (spatial grid)
         sgrid: dict[tuple[int, int], list[int]] = {}
         for idx, (_des, tb) in enumerate(sitems):
             for gx in range(int(math.floor((tb[0] - silk_gap_lim) / cell_sk)), int(math.floor((tb[2] + silk_gap_lim) / cell_sk)) + 1):
@@ -4229,7 +4271,7 @@ def audit_placement_dfm_p21(
                             }
                         )
 
-        # 3b. Silk text overlapping another non-exempt component's body / pad / silk envelope
+        # 3b. Designator silk text overlapping another non-exempt component's body / pad / silk envelope
         c_items = comp_items_by_side[copper_lid]
         cgrid: dict[tuple[int, int], list[int]] = {}
         for ci, (odes, _oc, opb) in enumerate(c_items):
@@ -4274,8 +4316,122 @@ def audit_placement_dfm_p21(
                     }
                 )
 
+        # 3c. Standalone functional `STRING` silkscreen checks (over pad / via / body / silk_bbox / text)
+        if str_items:
+            pad_grid_s: dict[tuple[int, int], list[tuple[str, str, tuple[float, float, float, float]]]] = {}
+            for odes_p, ocomp_p in pcb.components.items():
+                if odes_p in exempt_refs:
+                    continue
+                for pd in ocomp_p.pads:
+                    if pd.layer_id not in {copper_lid, 12}:
+                        continue
+                    pbb_s = (
+                        pd.x - pd.width * 0.5,
+                        pd.y - pd.height * 0.5,
+                        pd.x + pd.width * 0.5,
+                        pd.y + pd.height * 0.5,
+                    )
+                    for gx in range(int(math.floor(pbb_s[0] / cell_sk)), int(math.floor(pbb_s[2] / cell_sk)) + 1):
+                        for gy in range(int(math.floor(pbb_s[1] / cell_sk)), int(math.floor(pbb_s[3] / cell_sk)) + 1):
+                            pad_grid_s.setdefault((gx, gy), []).append((odes_p, str(pd.num), pbb_s))
+
+            combined_texts = [(t, b, "string") for t, b in str_items] + [(d, b, "designator") for d, b in sitems]
+            for s_idx, (stxt, stb) in enumerate(str_items):
+                scx, scy = 0.5 * (stb[0] + stb[2]), 0.5 * (stb[1] + stb[3])
+                # pad overlap
+                hit_pad: tuple[str, str, float] | None = None
+                for gx in range(int(math.floor(stb[0] / cell_sk)), int(math.floor(stb[2] / cell_sk)) + 1):
+                    for gy in range(int(math.floor(stb[1] / cell_sk)), int(math.floor(stb[3] / cell_sk)) + 1):
+                        for odes_p, pnum_p, pbb_s in pad_grid_s.get((gx, gy), ()):
+                            gp_s = _rect_signed_gap(stb, pbb_s)
+                            if gp_s < -0.05 and (hit_pad is None or gp_s < hit_pad[2]):
+                                hit_pad = (odes_p, pnum_p, gp_s)
+                if hit_pad is not None:
+                    string_over_pad.append(
+                        {
+                            "text": stxt,
+                            "hit_component": hit_pad[0],
+                            "hit_pad": f"{hit_pad[0]}.{hit_pad[1]}",
+                            "silk_layer_id": slid,
+                            "overlap_mil": round(-hit_pad[2], 2),
+                            "x": round(scx, 2),
+                            "y": round(scy, 2),
+                        }
+                    )
+                # via overlap
+                hit_via: tuple[float, float] | None = None
+                for gx in range(int(math.floor(stb[0] / cell_sk)), int(math.floor(stb[2] / cell_sk)) + 1):
+                    for gy in range(int(math.floor(stb[1] / cell_sk)), int(math.floor(stb[3] / cell_sk)) + 1):
+                        for vx_s, vy_s, vr_s in vgrid_sk.get((gx, gy), ()):
+                            nx_s = min(max(vx_s, stb[0]), stb[2])
+                            ny_s = min(max(vy_s, stb[1]), stb[3])
+                            if math.hypot(vx_s - nx_s, vy_s - ny_s) < vr_s:
+                                hit_via = (round(vx_s, 1), round(vy_s, 1))
+                                break
+                        if hit_via is not None:
+                            break
+                    if hit_via is not None:
+                        break
+                if hit_via is not None:
+                    string_over_via.append(
+                        {
+                            "text": stxt,
+                            "via_xy": [hit_via[0], hit_via[1]],
+                            "silk_layer_id": slid,
+                            "x": round(scx, 2),
+                            "y": round(scy, 2),
+                        }
+                    )
+                # component body / silk_bbox overlap
+                hit_b_s: tuple[str, str, float] | None = None
+                checked_ci_s: set[int] = set()
+                for gx in range(int(math.floor(stb[0] / cell_sk)), int(math.floor(stb[2] / cell_sk)) + 1):
+                    for gy in range(int(math.floor(stb[1] / cell_sk)), int(math.floor(stb[3] / cell_sk)) + 1):
+                        for ci in cgrid.get((gx, gy), ()):
+                            if ci in checked_ci_s:
+                                continue
+                            checked_ci_s.add(ci)
+                            odes_b = c_items[ci][0]
+                            g_body_s = _rect_signed_gap(stb, body_bboxes[odes_b])
+                            if g_body_s < -0.05 and (hit_b_s is None or g_body_s < hit_b_s[2]):
+                                hit_b_s = (odes_b, "body", g_body_s)
+                            else:
+                                g_sbox_s = _rect_signed_gap(stb, silk_bboxes[odes_b])
+                                if g_sbox_s < -0.05 and (hit_b_s is None or g_sbox_s < hit_b_s[2]):
+                                    hit_b_s = (odes_b, "silk_bbox", g_sbox_s)
+                if hit_b_s is not None:
+                    string_over_body.append(
+                        {
+                            "text": stxt,
+                            "hit_component": hit_b_s[0],
+                            "hit_target": hit_b_s[1],
+                            "silk_layer_id": slid,
+                            "overlap_mil": round(-hit_b_s[2], 2),
+                            "x": round(scx, 2),
+                            "y": round(scy, 2),
+                        }
+                    )
+                # text-vs-text (string-vs-string & string-vs-designator)
+                for o_idx in range(s_idx + 1, len(combined_texts)):
+                    otxt, otb, okind = combined_texts[o_idx]
+                    g_st = _rect_signed_gap(stb, otb)
+                    if g_st < -0.05:
+                        string_over_silk.append(
+                            {
+                                "pair": [stxt, otxt],
+                                "other_kind": okind,
+                                "silk_layer_id": slid,
+                                "overlap_mil": round(-g_st, 2),
+                                "x": round(scx, 2),
+                                "y": round(scy, 2),
+                            }
+                        )
+
     silk_text_overlap.sort(key=lambda r: (r["gap_mil"], r["pair"][0], r["pair"][1]))
     silk_text_over_other_body.sort(key=lambda r: (-r["overlap_mil"], r["designator"]))
+    string_over_pad.sort(key=lambda r: (-r["overlap_mil"], r["text"]))
+    string_over_silk.sort(key=lambda r: (-r["overlap_mil"], r["pair"][0], r["pair"][1]))
+    string_over_body.sort(key=lambda r: (-r["overlap_mil"], r["text"]))
 
     # 4. `passive_via_channel_pitch` (CAL-05): advisory only — warns only when 4-sided boxed-in with zero >=20 mil escape ray
     raw_tight_pairs: list[dict[str, Any]] = []
@@ -4420,7 +4576,39 @@ def audit_placement_dfm_p21(
                     f"P21 Silk Courtyard Overlap: {len(silk_courtyard_warnings)} same-side pair(s) overlap L3/L4 silk_bbox "
                     f"by ({silk_cy_warn:.1f}, {silk_cy_err:.1f}] mil ({pairs_preview})."
                 ),
-                "Adjust placement slightly so silkscreen courtyard boxes clear each other cleanly (>= 0-2 mil).",
+                "Adjust placement slightly so silkscreen courtyard boxes clear each other cleanly (>= 2.0 mil).",
+            )
+        )
+    if silk_whitebox_touch_overlaps:
+        swt0 = silk_whitebox_touch_overlaps[0]
+        pairs_preview = ", ".join(f"{r['refs'][0]}<->{r['refs'][1]}({r['overlap_mil']:.2f})" for r in silk_whitebox_touch_overlaps[:5])
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_whitebox_overlap({len(silk_whitebox_touch_overlaps)})",
+                float(swt0["x"]),
+                float(swt0["y"]),
+                (
+                    f"P21 Silk White-Box Overlap: {len(silk_whitebox_touch_overlaps)} same-side pair(s) cross L3/L4 silk_bbox "
+                    f"by <= {silk_cy_warn:.1f} mil ({pairs_preview})."
+                ),
+                "Separate adjacent passives/connectors until L3/L4 white silkscreen frames do not cross (target >= 2.0 mil gap).",
+            )
+        )
+    if silk_whitebox_sticking:
+        sws0 = silk_whitebox_sticking[0]
+        pairs_preview = ", ".join(f"{r['refs'][0]}<->{r['refs'][1]}({r['gap_mil']:.2f})" for r in silk_whitebox_sticking[:5])
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_whitebox_sticking({len(silk_whitebox_sticking)})",
+                float(sws0["x"]),
+                float(sws0["y"]),
+                (
+                    f"P21 Silk White-Box Sticking: {len(silk_whitebox_sticking)} same-side pair(s) have L3/L4 silk_bbox "
+                    f"gap in [0.0, {silk_stick_lim:.1f}) mil ({pairs_preview})."
+                ),
+                "Open >= 2.0 mil spacing between white silkscreen boxes so dense 0402/0603 arrays never fuse into one white blob.",
             )
         )
     if courtyard_errors:
@@ -4501,6 +4689,68 @@ def audit_placement_dfm_p21(
                     f"on another component's body/pad area (e.g. '{sb0['designator']}' over {sb0['hit_component']})."
                 ),
                 "Place each designator strictly outside neighbor component bodies and pads (e.g. in >= 28 mil via streets).",
+            )
+        )
+    if string_over_pad:
+        sp0 = string_over_pad[0]
+        preview = ", ".join(f"'{r['text']}'@{r['hit_pad']}" for r in string_over_pad[:5])
+        p21_findings.append(
+            (
+                "error",
+                f"P21:silk_string_over_pad({len(string_over_pad)})",
+                float(sp0["x"]),
+                float(sp0["y"]),
+                (
+                    f"P21 Functional STRING Over Pad: {len(string_over_pad)} standalone silkscreen STRING(s) overlap "
+                    f"exposed pads ({preview})."
+                ),
+                "Move functional silkscreen labels into open soldermask space (Stage C after routing & pour).",
+            )
+        )
+    if string_over_via:
+        sv0 = string_over_via[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_string_over_via({len(string_over_via)})",
+                float(sv0["x"]),
+                float(sv0["y"]),
+                (
+                    f"P21 Functional STRING Over Via: {len(string_over_via)} standalone silkscreen STRING(s) cross "
+                    f"via rings (e.g. '{sv0['text']}' near {sv0['via_xy']})."
+                ),
+                "Nudge functional silkscreen labels clear of via rings for crisp legend legibility.",
+            )
+        )
+    if string_over_silk:
+        ss0 = string_over_silk[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_string_over_silk({len(string_over_silk)})",
+                float(ss0["x"]),
+                float(ss0["y"]),
+                (
+                    f"P21 Functional STRING Collision: {len(string_over_silk)} standalone silkscreen STRING pair(s) "
+                    f"collide with text (e.g. '{ss0['pair'][0]}' / '{ss0['pair'][1]}' L{ss0['silk_layer_id']})."
+                ),
+                "Separate overlapping functional silkscreen labels and designators.",
+            )
+        )
+    if string_over_body:
+        sbd0 = string_over_body[0]
+        preview = ", ".join(f"'{r['text']}'@{r['hit_component']}({r['hit_target']})" for r in string_over_body[:5])
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_string_over_body({len(string_over_body)})",
+                float(sbd0["x"]),
+                float(sbd0["y"]),
+                (
+                    f"P21 Functional STRING Over Body/Silkbox: {len(string_over_body)} standalone silkscreen STRING(s) "
+                    f"intrude onto component bodies or white frames ({preview})."
+                ),
+                "Place functional labels in clear soldermask corridors outside component bodies and white frames.",
             )
         )
     if cluster_pairs:
@@ -4589,12 +4839,18 @@ def audit_placement_dfm_p21(
         + len(courtyard_errors)
         + len(mh_violations)
         + len(solder_pad_errors)
+        + len(string_over_pad)
     )
     p21_warning_count = (
         len(silk_courtyard_warnings)
+        + len(silk_whitebox_touch_overlaps)
+        + len(silk_whitebox_sticking)
         + len(courtyard_warnings)
         + len(silk_text_overlap)
         + len(silk_text_over_other_body)
+        + len(string_over_via)
+        + len(string_over_silk)
+        + len(string_over_body)
         + len(cluster_pairs)
         + len(solder_pad_warnings)
         + len(tall_connector_solder_shadows)
@@ -4612,10 +4868,15 @@ def audit_placement_dfm_p21(
             "silk_courtyard_overlap": {
                 "warn_overlap_mil": round(silk_cy_warn, 2),
                 "error_overlap_mil": round(silk_cy_err, 2),
+                "sticking_gap_mil": round(silk_stick_lim, 2),
                 "error_count": len(silk_courtyard_errors),
                 "warning_count": len(silk_courtyard_warnings),
+                "touch_overlap_count": len(silk_whitebox_touch_overlaps),
+                "sticking_count": len(silk_whitebox_sticking),
                 "errors": silk_courtyard_errors[:30],
                 "warnings": silk_courtyard_warnings[:30],
+                "touch_overlaps": silk_whitebox_touch_overlaps[:30],
+                "sticking_pairs": silk_whitebox_sticking[:30],
             },
             "courtyard_body_clearance": {
                 "error_limit_mil": round(err_lim, 2),
@@ -4649,8 +4910,18 @@ def audit_placement_dfm_p21(
             "silk_collision": {
                 "silk_text_overlap_count": len(silk_text_overlap),
                 "silk_text_over_other_body_count": len(silk_text_over_other_body),
+                "checked_strings": sum(len(v) for v in string_boxes_by_layer.values()),
+                "outside_board_legends": outside_board_legends,
+                "string_over_pad_count": len(string_over_pad),
+                "string_over_via_count": len(string_over_via),
+                "string_over_silk_count": len(string_over_silk),
+                "string_over_body_count": len(string_over_body),
                 "silk_text_overlap": silk_text_overlap[:30],
                 "silk_text_over_other_body": silk_text_over_other_body[:30],
+                "string_over_pad": string_over_pad[:30],
+                "string_over_via": string_over_via[:30],
+                "string_over_silk": string_over_silk[:30],
+                "string_over_body": string_over_body[:30],
             },
             "passive_via_channel_pitch": {
                 "min_channel_mil": round(chan_lim, 2),
@@ -5349,6 +5620,252 @@ def audit_power_and_system_advisories(
     }
 
 
+_P26_EXEMPT_REF_RE = re.compile(r"^(?:TP|MP|MH|H|M|MK|FID|LOGO|SLOT|HOLE)\d*$", re.IGNORECASE)
+_P26_EXEMPT_META_RE = re.compile(
+    r"(?:TEST[-_ ]?POINT|FIDUCIAL|MOUNT(?:ING)?[-_ ]?HOLE|HEATSINK|MARK\b|MOUSE[-_ ]?BITE|LOGO|GRAPHIC|PANEL|SLOT[-_ ]?HOLE)",
+    re.IGNORECASE,
+)
+_P26_SMD_SIZE_RE = re.compile(r"(?:^|[^0-9])(0201|0402|0603|0805|1206|1210|2010|2512)(?:$|[^0-9])")
+_P26_ANON_NET_RE = re.compile(r"^\$\d+N\d+$")
+_P26_COMMON_VALUES: dict[str, str] = {
+    "100NF": "100nF",
+    "0.1UF": "100nF",
+    "100N": "100nF",
+    "104": "100nF",
+    "10NF": "10nF",
+    "10N": "10nF",
+    "103": "10nF",
+    "1NF": "1nF",
+    "1N": "1nF",
+    "102": "1nF",
+    "1UF": "1uF",
+    "1U": "1uF",
+    "10UF": "10uF",
+    "10U": "10uF",
+    "22UF": "22uF",
+    "22U": "22uF",
+    "22PF": "22pF",
+    "22P": "22pF",
+    "10K": "10k",
+    "10KOHM": "10k",
+    "10KΩ": "10k",
+    "4.7K": "4.7k",
+    "4K7": "4.7k",
+    "5.1K": "5.1k",
+    "5K1": "5.1k",
+    "1K": "1k",
+    "1KOHM": "1k",
+    "2.2K": "2.2k",
+    "2K2": "2.2k",
+    "47K": "47k",
+    "100K": "100k",
+    "100R": "100R",
+    "100OHM": "100R",
+    "100Ω": "100R",
+    "0R": "0R",
+    "0OHM": "0R",
+    "0Ω": "0R",
+    "22R": "22R",
+    "33R": "33R",
+}
+
+
+def _normalize_p26_value(raw: str) -> str | None:
+    s = re.sub(r"\s+", "", (raw or "").upper())
+    s = s.split("/")[0].split(",")[0]
+    s = re.sub(r"(?:±?\d+%|[XCN][57O][RGP]|\d+V)$", "", s)
+    return _P26_COMMON_VALUES.get(s)
+
+
+def audit_part_standardization_p26(
+    pcb: ParsedPcb,
+    *,
+    strict_3d: bool = False,
+) -> dict[str, Any]:
+    """Gate P26: 100% 3D model coverage, passive BOM package fragmentation & anonymous power/switch net audit (Wave 7.7)."""
+    from .pcb_metrics import is_exempt_structural_component
+
+    total_fitted = 0
+    with_3d_count = 0
+    exempt_count = 0
+    missing_3d_items: list[dict[str, Any]] = []
+    pkg_by_cat: dict[str, dict[str, int]] = {"R": {}, "C": {}}
+    val_pkgs: dict[tuple[str, str], dict[str, list[str]]] = {}
+
+    for des, comp in sorted(pcb.components.items()):
+        meta_s = f"{comp.footprint_name} {comp.value} {comp.mpn}"
+        is_exempt = (
+            is_exempt_structural_component(comp)
+            or bool(_P26_EXEMPT_REF_RE.match(des.strip()))
+            or bool(_P26_EXEMPT_META_RE.search(meta_s))
+            or (len(comp.pads) <= 1 and not comp.footprint_name.strip())
+        )
+        if is_exempt:
+            exempt_count += 1
+            continue
+        if not comp.add_into_bom:
+            exempt_count += 1
+            continue
+        total_fitted += 1
+        m3 = str(getattr(comp, "model_3d", "") or "").strip()
+        if m3:
+            with_3d_count += 1
+        else:
+            missing_3d_items.append(
+                {
+                    "ref": des,
+                    "footprint": comp.footprint_name,
+                    "lcsc": comp.lcsc,
+                    "value": comp.value,
+                    "x": round(comp.x, 2),
+                    "y": round(comp.y, 2),
+                }
+            )
+        # Passive package fragmentation (2-pin R/C SMD)
+        cat = "R" if re.match(r"^R\d+", des, re.IGNORECASE) else ("C" if re.match(r"^C\d+", des, re.IGNORECASE) else "")
+        if cat and len(comp.pads) == 2 and all(p.hole_d <= 0.1 for p in comp.pads):
+            m_sz = _P26_SMD_SIZE_RE.search((comp.footprint_name or "").upper())
+            if m_sz:
+                sz = m_sz.group(1)
+                pkg_by_cat[cat][sz] = pkg_by_cat[cat].get(sz, 0) + 1
+                norm_v = _normalize_p26_value(comp.value or "")
+                if norm_v:
+                    val_pkgs.setdefault((cat, norm_v), {}).setdefault(sz, []).append(des)
+
+    missing_3d_count = len(missing_3d_items)
+    coverage_pct = round(100.0 * with_3d_count / total_fitted, 2) if total_fitted > 0 else 100.0
+
+    fragmented_categories: dict[str, dict[str, int]] = {
+        cat: dict(sorted(counts.items()))
+        for cat, counts in pkg_by_cat.items()
+        if len(counts) >= 4
+    }
+    split_common_values: list[dict[str, Any]] = []
+    for (cat, norm_v), by_sz in sorted(val_pkgs.items()):
+        if len(by_sz) >= 2:
+            split_common_values.append(
+                {
+                    "category": cat,
+                    "value": norm_v,
+                    "packages": {sz: sorted(refs) for sz, refs in sorted(by_sz.items())},
+                }
+            )
+
+    # Anonymous `$1N*` / `$2N*` power/switch net audit
+    anon_nets = sorted(n for n in pcb.nets if _P26_ANON_NET_RE.match((n or "").strip()))
+    max_width_by_net: dict[str, float] = {}
+    for tr in pcb.tracks:
+        if tr.net in anon_nets:
+            w = float(tr.width)
+            if w > max_width_by_net.get(tr.net, 0.0):
+                max_width_by_net[tr.net] = w
+    ind_nets: set[str] = set()
+    pwr_comp_hits: dict[str, int] = {}
+    for des, comp in pcb.components.items():
+        du = des.upper()
+        is_ind = bool(re.match(r"^L\d+$", du)) and len(comp.pads) == 2 and "NH" not in f"{comp.value} {comp.mpn}".upper()
+        is_pwr_dev = bool(re.match(r"^(?:U|Q|D|F|FB)\d+$", du))
+        for pd in comp.pads:
+            if pd.net not in anon_nets:
+                continue
+            if is_ind:
+                ind_nets.add(pd.net)
+            if is_pwr_dev:
+                pwr_comp_hits[pd.net] = pwr_comp_hits.get(pd.net, 0) + 1
+    anon_power_or_switch_nets: list[dict[str, Any]] = []
+    for an in anon_nets:
+        mw = round(max_width_by_net.get(an, 0.0), 2)
+        is_ind_hit = an in ind_nets
+        if is_ind_hit or mw >= 15.0:
+            anon_power_or_switch_nets.append(
+                {
+                    "net": an,
+                    "reason": "inductor_or_switch_node" if is_ind_hit else f"wide_track_{mw}mil",
+                    "max_track_width_mil": mw,
+                    "power_dev_pins": pwr_comp_hits.get(an, 0),
+                }
+            )
+
+    p26_findings: list[tuple[str, str, float, float, str, str]] = []
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    cx_b, cy_b = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+    if missing_3d_count > 0:
+        sev_3d = "error" if strict_3d else "warning"
+        sample_m = ", ".join(f"{it['ref']}({it['footprint'] or 'no-fp'}/{it['lcsc'] or 'no-lcsc'})" for it in missing_3d_items[:6])
+        p26_findings.append(
+            (
+                sev_3d,
+                f"P26:missing_3d({missing_3d_count})",
+                float(missing_3d_items[0]["x"]),
+                float(missing_3d_items[0]["y"]),
+                (
+                    f"P26 Missing 3D Models: {missing_3d_count}/{total_fitted} fitted part(s) lack a 3D Model binding "
+                    f"(coverage={coverage_pct:.1f}%; e.g. {sample_m})."
+                ),
+                "Hydrate LCSC parts via `--live` / `SYS_LIB` or bind official passive 3D models (`passive-3d.js`) until 3d_coverage_pct == 100%.",
+            )
+        )
+    if fragmented_categories or split_common_values:
+        parts_msg = []
+        if fragmented_categories:
+            parts_msg.append(
+                "fragmented="
+                + "; ".join(f"{k}:{list(v.keys())}" for k, v in fragmented_categories.items())
+            )
+        if split_common_values:
+            parts_msg.append(
+                "split_values="
+                + ", ".join(f"{it['category']}:{it['value']}({list(it['packages'].keys())})" for it in split_common_values[:4])
+            )
+        p26_findings.append(
+            (
+                "warning",
+                f"P26:bom_fragmentation({len(fragmented_categories) + len(split_common_values)})",
+                cx_b,
+                cy_b,
+                f"P26 Passive Package Fragmentation: {'; '.join(parts_msg)}.",
+                "Standardize common R/C values (e.g. 100nF, 10k) onto a single primary SMD size unless power/voltage derating requires a larger body.",
+            )
+        )
+    if anon_power_or_switch_nets:
+        sample_an = ", ".join(r["net"] for r in anon_power_or_switch_nets[:6])
+        p26_findings.append(
+            (
+                "warning",
+                f"P26:anonymous_power_net({len(anon_power_or_switch_nets)})",
+                cx_b,
+                cy_b,
+                (
+                    f"P26 Anonymous Power/Switch Nets: {len(anon_power_or_switch_nets)} unnamed net(s) "
+                    f"({sample_an}) carry inductor/switch or wide (>=15 mil) power copper."
+                ),
+                "Assign explicit electrical net names (e.g. BUCK_SW, VBUS_PROT, VDD_3V3) in schematic before PCB signoff.",
+            )
+        )
+
+    p26_errors = sum(1 for sev, *_ in p26_findings if sev == "error")
+    p26_warnings = sum(1 for sev, *_ in p26_findings if sev == "warning")
+    return {
+        "summary": {
+            "strict_3d": bool(strict_3d),
+            "total_fitted": total_fitted,
+            "exempt_count": exempt_count,
+            "with_3d_count": with_3d_count,
+            "missing_3d_count": missing_3d_count,
+            "3d_coverage_pct": coverage_pct,
+            "missing_3d_items": missing_3d_items[:100],
+            "passive_packages": pkg_by_cat,
+            "fragmented_categories": fragmented_categories,
+            "split_common_values": split_common_values[:30],
+            "anonymous_nets_total": len(anon_nets),
+            "anonymous_power_or_switch_nets": anon_power_or_switch_nets[:50],
+            "error_count": p26_errors,
+            "warning_count": p26_warnings,
+        },
+        "findings": p26_findings,
+    }
+
+
 def format_pcb_audit_text(report: dict[str, Any]) -> str:
     """Format a concise human-readable PCB audit text report with prominent P20 & P21 craftsmanship metrics."""
     sm = report.get("summary") or {}
@@ -5363,6 +5880,7 @@ def format_pcb_audit_text(report: dict[str, Any]) -> str:
     p21_sc = p21.get("silk_courtyard_overlap") or {}
     p22 = sm.get("board_edge_overhang_p22") or {}
     p23 = sm.get("via_body_pad_dfm_p23") or {}
+    p26 = sm.get("part_standardization_p26") or {}
     hlth = sm.get("layout_health_profile") or {}
     cov = hlth.get("body_area_coverage_pct") or {}
     status = "PASS" if report.get("passed") else "FAIL"
@@ -5395,9 +5913,20 @@ def format_pcb_audit_text(report: dict[str, Any]) -> str:
             f"  mounting_hole_keepout    : violations={p21_mh.get('violation_count', 0)} "
             f"(holes={p21_mh.get('mounting_holes_detected', 0)}, keepout={p21_mh.get('keepout_margin_mil', 50.0)} mil)\n"
             f"  silk_collision           : silk_over_silk={p21_sk.get('silk_text_overlap_count', 0)}, "
-            f"silk_over_body={p21_sk.get('silk_text_over_other_body_count', 0)}\n"
+            f"silk_over_body={p21_sk.get('silk_text_over_other_body_count', 0)}, "
+            f"str_pad={p21_sk.get('string_over_pad_count', 0)}, str_body={p21_sk.get('string_over_body_count', 0)}, "
+            f"str_silk={p21_sk.get('string_over_silk_count', 0)}, str_via={p21_sk.get('string_over_via_count', 0)}\n"
             f"  passive_via_channel_pitch: cluster_pairs={p21_pv.get('cluster_pair_count', 0)} "
             f"(padlocked={p21_pv.get('padlocked_passives_count', 0)}, raw<24mil={p21_pv.get('raw_tight_pair_count', 0)})"
+        ),
+        "--- P26 Part Standardization & 3D Model Coverage (Wave 7.7) ---",
+        (
+            f"  3D coverage              : {p26.get('with_3d_count', 0)}/{p26.get('total_fitted', 0)} "
+            f"({p26.get('3d_coverage_pct', 100.0)}%), missing={p26.get('missing_3d_count', 0)}, "
+            f"strict_3d={p26.get('strict_3d', False)}\n"
+            f"  BOM / anonymous nets     : frag_cats={list((p26.get('fragmented_categories') or {}).keys())}, "
+            f"split_vals={len(p26.get('split_common_values') or ())}, "
+            f"anon_pwr_sw={len(p26.get('anonymous_power_or_switch_nets') or ())}"
         ),
         "--- P22 Edge Overhang / P23 Via-Body / Diagnostic Health (Non-Blocking) ---",
         (
@@ -5636,6 +6165,7 @@ def audit_pcb_file(
     diff_pairs: list[Any] | None = None,
     timing_groups: list[dict[str, Any]] | None = None,
     auto_detect_diff_pairs: bool = False,
+    strict_3d: bool = False,
 ) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
@@ -5654,6 +6184,7 @@ def audit_pcb_file(
         diff_pairs=diff_pairs,
         timing_groups=timing_groups,
         auto_detect_diff_pairs=auto_detect_diff_pairs,
+        strict_3d=strict_3d,
     )
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)

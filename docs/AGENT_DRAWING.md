@@ -110,6 +110,16 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
     - **泪滴（`TEARDROP`）诚实说明**：原生 EasyEDA Pro `.epcb2` 将泪滴存为绑定精确 `[pad_id, track_id]` 的预计算 `ARC` 多边形，底座暂不凭空捏造 `TEARDROP` 弧段（需要时请在原生客户端内一键添加泪滴后再导 Gerber）。
 - 重开比较目标记录、叠层与规则、线孔/铺铜/铜块/禁布区/挖空/板框/丝印与位号显隐几何及焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_fills`、`removed_fills`、`added_regions`、`removed_regions`、`added_cutouts`、`added_silk_texts`、`hidden_designators`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
 
+### 两阶段丝印流程与 `Candis` 纯净红铜配色规范（Wave 7.7）
+
+1. **两阶段丝印流程（Stage A → B → C，严禁边摆件边塞功能丝印）**：
+   - **阶段 A（布局冻结）**：达成器件本体/焊盘/白框零重叠与防粘连（`P21` `silk_bbox` 建议净距 `>= 2.0 mil`，零 `< 0` 交叉）、双面可焊性与 **`P26` 100% 3D 标准化**（`pcb-audit --strict-3d` 校验 `MISSING_3D == 0`；带 LCSC `C` 编号阻容感在 `--live` 优先走 `SYS_LIB` 水化，离线模板通过 `passive-3d.js` 绑定官方 3D 模型），先隐藏细碎阻容位号（`hide_designators`），**暂不摆放功能丝印 `STRING`**。
+   - **阶段 B（布线与铺铜）**：完成关键高速差分/50Ω RF、100% 全网连通、护栏式外层 GND 铺铜（`outer_layer_gnd_pour: "guarded"`, `keep_island: false`）、缝合地孔与功率实心 `FILL` 铜块。
+   - **阶段 C（统一丝印终审）**：在真实空余蓝油/绿油区统一落位产品级独立 `STRING` 功能丝印（如 `USB-C PD`、`24V IN`、`BOOT`、`RST`），跑通升级版 **`S4`（含全部 `layer_id in {3, 4}` 独立 `STRING`）** 零压焊盘/零压过孔/零压本体白框/零互撞硬门禁，并实拍真机 3D 四视角验真。
+2. **`Candis` 纯净红铜配色规范**：
+   - 顶层铺地与功率 `FILL` 铜皮默认均保持原生红铜（`specialColor = null`），**严禁把大块电源铜皮或焊盘刷成黄/青/橙色补丁**（避免喧宾夺主、淹没真实走线层次）。
+   - 全板仅保留**双色高亮**：高速差分对（`#00FF00`）与 `50Ω` RF 走线（`#FFFF00`）。
+
 ### 四个显式视觉检查点与商业板可选启发技巧
 
 以下检查点帮你尽早发现 3D/装配/铺铜瑕疵；右侧商业技巧源自 9 块开源标杆板的量化共识，**仅为可选启发，绝非限制自主思路的死规则**：
@@ -119,7 +129,7 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 3. **检查点 ③ · 外层铺铜与去碎铜后**：顶底外层大胆铺地铜（`keepIsland: false`、5–6 mil 铜皮间距），已通过地孔/焊盘牢牢接地的多块外层铜皮是正常商业工艺；仅针对真正 0 过孔悬浮死铜或细长未缝合尖刺补地孔或用 `<= 5 mil` 手术刀微缝 `PROHIBIT COPPER` 切断；
 4. **检查点 ④ · 终审真机 3D 自挑刺**：全板签核前在只读副本实拍真机 3D `top`/`bottom`/`iso`/`bottom_iso`（自动裁黑边并恢复原 PCB 标签页，绝不保存修改），肉眼复核无叠压/悬空/反字，按需隐藏密集 `0201` 位号并补粗体功能丝印（`silk_texts`）与 `via_tented: true`（`-1000`）。
 
-### 「七分布局、三分布线」IPC-7351 布局铁律（`P21`–`P25` 门禁）
+### 「七分布局、三分布线」IPC-7351 布局铁律（`P21`–`P26` 门禁）
 
 布局质量直接决定可布通性、可焊性与返修性。**当没有外壳/结构硬尺寸约束时，先按功能模块聚簇并累加真实 `L48`/`L3` 封装包络（含边缘连接器与安装孔禁布环），再确定合理板框尺寸**；摆件前先用 `signal` 或 `pcb-inspect --view components` 读取真实 `body_bbox_local_mil`、`silk_bbox_local_mil` 与四边相对原点偏移（`origin_to_edge_mil` / `edge_alignment`），算准齐边/沉板坐标。高质量无碎铜且缝合孔合理的外层/顶层铺铜完全值得鼓励（底座不设僵化的“禁外层铺铜”或空白率硬阻断；布局健康度画像仅为只读诊断指标）。进入布线前，**必须先过 `P21_PLACEMENT_DFM_CRAFTSMANSHIP`（含 `P22`/`P23` 物理门禁）与 `S4` 丝印检查**：
 

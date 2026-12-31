@@ -43,7 +43,10 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert rep["case4_4layer_signoff"]["silk_issues_after_remediation"] == 0
         assert rep["case4_4layer_signoff"]["after_passed"] is True
         assert rep["case4_4layer_signoff"]["after_errors"] == 0
-        assert rep["case4_4layer_signoff"]["after_warnings"] == 0
+        # Wave 7.7 honestly surfaces 2 non-blocking warnings on the legacy Case 4 fixture:
+        #   1) P21:silk_whitebox_sticking (J3<->RLY1 at 0.00 mil)
+        #   2) P26:missing_3d (9/9 legacy pre-W7.7 fixture parts without 3D Model bindings)
+        assert rep["case4_4layer_signoff"]["after_warnings"] == 2
         assert (Path(tmp) / "case1_pcb_audit.svg").is_file()
         assert (Path(tmp) / "case1_ibom.html").is_file()
         assert (Path(tmp) / "case2_faulty" / "pcb_audit.svg").is_file()

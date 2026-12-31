@@ -766,6 +766,8 @@ function buildFootprintDoc(spec) {
   return { lines: b.lines, pads, attrs };
 }
 
+const { applyPassive3dAttributes } = require('./passive-3d');
+
 // ------------------------------------------------- device doc (2 lines)
 function buildDeviceDoc(spec) {
   const b = new DocBuilder();
@@ -783,12 +785,16 @@ function buildDeviceDoc(spec) {
       name: spec.footprintName || '', uuid: spec.footprintUuid, source: ''
     });
   }
+  const tags = Array.isArray(spec.tags) ? spec.tags : [];
+  if (spec.designator !== null && !tags.includes('网络标识') && !tags.includes('跨页连接标识')) {
+    applyPassive3dAttributes(attributes, spec.footprintName || '', spec.designator || spec.title);
+  }
   attributes.SymbolName = JSON.stringify({
     name: spec.symbolName || spec.title, uuid: spec.symbolUuid, source: ''
   });
   b.add('META', {
     title: spec.title,
-    tags: spec.tags || [],
+    tags,
     source: spec.source,
     images: [],
     attributes

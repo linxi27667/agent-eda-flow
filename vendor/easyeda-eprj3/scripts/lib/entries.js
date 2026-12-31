@@ -10,6 +10,13 @@
 const fs = require('fs');
 const path = require('path');
 const E = require('./eprj3');
+const {
+  OFFICIAL_SYS_LIB_UUID,
+  STANDARD_PASSIVE_3D_MODELS,
+  canonicalPassiveKey,
+  resolvePassive3dModel,
+  applyPassive3dAttributes
+} = require('./passive-3d');
 
 const TEMPLATE_DIR = path.join(__dirname, '..', '..', 'templates', 'library', 'symbol');
 
@@ -29,6 +36,9 @@ function loadTemplateEntry(name) {
   }
 }
 
+// Non-physical schematic net markers (power flags / off-page ports) intentionally
+// keep empty 3D model fields. Physical SMD passives bind official 3D models via
+// `passive-3d.js` (`resolvePassive3dModel` / `applyPassive3dAttributes`).
 const NET_ATTRS = (net) => ({
   'Global Net Name': net,
   Name: net,
@@ -139,4 +149,14 @@ function buildPortEntry(project, net, portKind, name) {
   };
 }
 
-module.exports = { buildPowerEntry, buildPortEntry, loadTemplateEntry, NET_ATTRS };
+module.exports = {
+  buildPowerEntry,
+  buildPortEntry,
+  loadTemplateEntry,
+  NET_ATTRS,
+  OFFICIAL_SYS_LIB_UUID,
+  STANDARD_PASSIVE_3D_MODELS,
+  canonicalPassiveKey,
+  resolvePassive3dModel,
+  applyPassive3dAttributes
+};

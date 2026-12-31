@@ -22,6 +22,7 @@ const P = require('./lib/parts');
 const D = require('./lib/design');
 const Layout = require('./lib/authored-layout');
 const FA = require('./lib/fp-auto');
+const { applyPassive3dAttributes } = require('./lib/passive-3d');
 const { parseArgs, printHelp, die } = require('./lib/utils');
 
 const SCHEMA = [
@@ -42,7 +43,8 @@ const SCHEMA = [
   { name: 'quiet', desc: 'only print the final summary line', hasValue: false },
   { name: 'geometry', desc: 'print resolved symbol and footprint geometry as JSON; write no project', hasValue: false },
   { name: 'keep-tmp', desc: 'keep the .tmp staging area', hasValue: false },
-  { name: 'keep-layout', desc: 'reuse existing PCB coordinates; supply explicit positions for new footprints and all intended copper', hasValue: false }
+  { name: 'keep-layout', desc: 'reuse existing PCB coordinates; supply explicit positions for new footprints and all intended copper', hasValue: false },
+  { name: 'live-passives', desc: 'hydrate LCSC-tagged 2-pin passives (R/C/L) through the live EasyEDA Pro SYS_LIB client for official footprints & 3D models', hasValue: false }
 ];
 
 const SKILL_OWNED = ['sch', 'pcb', 'panel', '.tmp'];
@@ -316,7 +318,7 @@ function twoPinIsVertical(sym, rotation) {
   return !anyHorizExit;
 }
 
-function deviceBomAttributes(part) {
+function deviceBomAttributes(part, fpEntry) {
   const attrs = {};
   if (!part) return attrs;
   if (part.lcsc) {
@@ -328,6 +330,21 @@ function deviceBomAttributes(part) {
   if (part.supplierFootprint) attrs['Supplier Footprint'] = String(part.supplierFootprint);
   if (part.jlcpcbPartClass) attrs['JLCPCB Part Class'] = String(part.jlcpcbPartClass);
   if (part.value) attrs.Value = String(part.value);
+  const libProps = (part.libraryEntry && part.libraryEntry.otherProperty) || {};
+  const m3 = part['3D Model'] || part.model3d || (part.libraryEntry && part.libraryEntry.model3d) || libProps['3D Model'] || '';
+  const t3 = part['3D Model Title'] || part.model3dTitle || (part.libraryEntry && part.libraryEntry.model3dTitle) || libProps['3D Model Title'] || '';
+  const tr3 = part['3D Model Transform'] || part.model3dTransform || (part.libraryEntry && part.libraryEntry.model3dTransform) || libProps['3D Model Transform'] || '';
+  if (m3) {
+    attrs['3D Model'] = String(m3);
+    if (t3) attrs['3D Model Title'] = String(t3);
+    if (tr3) attrs['3D Model Transform'] = String(tr3);
+  } else {
+    const fpName = (fpEntry && (fpEntry.title || fpEntry.name))
+      || (typeof part.footprint === 'string' ? part.footprint : (part.footprint && part.footprint.name))
+      || part.supplierFootprint
+      || '';
+    applyPassive3dAttributes(attrs, fpName, part);
+  }
   attrs['Add into BOM'] = part.dnp ? 'no' : 'yes';
   attrs['Convert to PCB'] = part.convertToPcb === false ? 'no' : 'yes';
   return attrs;
@@ -384,7 +401,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     : (pl.part.multiUnitBase && design && design.multiUnits[pl.part.multiUnitBase])
       ? (() => { const m = design.multiUnits[pl.part.multiUnitBase]; if (!m.deviceUuid) m.deviceUuid = E.uuid16(); return m.deviceUuid; })()
       : E.uuid16();
-  const devAttrs = deviceBomAttributes(pl.part);
+  const devAttrs = deviceBomAttributes(pl.part, fpEntry);
   const deviceDoc = existingSync
     ? existingSync.deviceDoc
     : E.buildDeviceDoc({
@@ -513,7 +530,7 @@ function placePcbComponent(em, project, design, pl, lib, opts) {
     symbolName: sym.entry.title || sym.name,
     footprintUuid: fpEntry.footprintUuid,
     footprintName: fpEntry.title || fpEntry.name,
-    attributes: deviceBomAttributes(part),
+    attributes: deviceBomAttributes(part, fpEntry),
     tags: [],
     source: E.makeSource(E.uuid32(), project.index.owner_uuid),
     client: project.client,
@@ -614,6 +631,24 @@ function main() {
   // No local cache and no document download: the client returns the device
   // geometry (layout) and later places the official symbol/footprint instances
   // itself. See lib/cli-lib.js.
+  if (opts['live-passives'] || design.hydratePassives === true) {
+    const stdSyms = new Set(['RES', 'CAP', 'IND']);
+    for (const p of design.parts) {
+      if (p.libraryRef || p.ic || p.hydrate === false) continue;
+      const lcsc = String(p.lcsc || '').trim().toUpperCase();
+      if (!/^C\d{4,}$/.test(lcsc) || /^C99\d{6,}$/.test(lcsc)) continue;
+      if (!stdSyms.has(String(p.symbol || '').toUpperCase())) continue;
+      if (Object.keys(p.pins || {}).length !== 2) continue;
+      p.libraryRef = {
+        name: String(p.mpn || p.value || lcsc),
+        lcsc,
+        deviceUuid: p.deviceUuid ? String(p.deviceUuid) : undefined,
+        subPartName: undefined
+      };
+      p.symbol = undefined;
+      p.footprint = undefined;
+    }
+  }
   const libRefs = design.parts.filter((p) => p.libraryRef);
   if (libRefs.length) {
     const CLI_LIB = require('./lib/cli-lib');

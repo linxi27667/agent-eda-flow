@@ -43,6 +43,7 @@ from .eprj3_parser import (
 from .pcb_audit import (
     DIFF_SUFFIX_PAIRS,
     RF_NET_RE,
+    audit_part_standardization_p26,
     audit_placement_dfm_p21,
     audit_timing_groups,
     compute_diff_pair_body_coupling,
@@ -394,6 +395,65 @@ def audit_silkscreen_quality(
                 seen_bm.add(key_bm)
                 bottom_not_mirrored.append({"designator": txt_all, "layer_id": 4, "mirror": False, "x": round(s_all.x, 1), "y": round(s_all.y, 1)})
 
+    # Wave 7.7: Standalone functional `STRING` silkscreen checks (distinct from component designator counts)
+    fab_placeholder_re = re.compile(r"^JLC(?:JLC)+$", re.IGNORECASE)
+    string_boxes: list[tuple[str, tuple[float, float, float, float], int]] = []
+    outside_board_legends = 0
+    for s_str in pcb.silk_texts:
+        txt_s = s_str.text.strip()
+        if not txt_s or txt_s in comp_map or s_str.layer_id not in {3, 4}:
+            continue
+        if fab_placeholder_re.match(txt_s):
+            continue
+        tb_s = estimate_silk_text_bbox(
+            s_str.x,
+            s_str.y,
+            txt_s,
+            float(s_str.font_size or 40.0),
+            float(s_str.angle),
+            str(getattr(s_str, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"),
+            mirror=bool(s_str.mirror),
+        )
+        scx, scy = 0.5 * (tb_s[0] + tb_s[2]), 0.5 * (tb_s[1] + tb_s[3])
+        if not (bx1 <= scx <= bx2 and by1 <= scy <= by2):
+            outside_board_legends += 1
+            continue
+        string_boxes.append((txt_s, tb_s, int(s_str.layer_id)))
+
+    string_over_pad: list[dict[str, Any]] = []
+    string_over_via: list[dict[str, Any]] = []
+    string_over_silk: list[dict[str, Any]] = []
+    string_over_body: list[dict[str, Any]] = []
+    str_vias = [(v.x, v.y, v.via_d / 2.0 + 1.0) for v in (*pcb.vias, *pcb.footprint_vias)]
+    for sidx, (stxt, stb, slid_s) in enumerate(string_boxes):
+        scx, scy = 0.5 * (stb[0] + stb[2]), 0.5 * (stb[1] + stb[3])
+        cl_s = 1 if slid_s == 3 else 2
+        for px1, py1, px2, py2, plid, pdes in pad_boxes:
+            if plid in {cl_s, 12} and pdes in comp_map and not is_exempt_structural_component(comp_map[pdes]):
+                gp_s = _rect_gap(stb, (px1, py1, px2, py2))
+                if gp_s < -0.05:
+                    string_over_pad.append({"text": stxt, "hit_component": pdes, "silk_layer_id": slid_s, "overlap_mil": round(-gp_s, 2), "x": round(scx, 1), "y": round(scy, 1)})
+                    break
+        for vx, vy, vr in str_vias:
+            nx = min(max(vx, stb[0]), stb[2])
+            ny = min(max(vy, stb[1]), stb[3])
+            if math.hypot(vx - nx, vy - ny) < vr:
+                string_over_via.append({"text": stxt, "via_xy": [round(vx, 1), round(vy, 1)], "silk_layer_id": slid_s, "x": round(scx, 1), "y": round(scy, 1)})
+                break
+        for odes, opb in non_exempt_bodies.get(cl_s, ()):
+            g_sb = _rect_gap(stb, opb)
+            if g_sb < -0.05:
+                string_over_body.append({"text": stxt, "hit_component": odes, "silk_layer_id": slid_s, "overlap_mil": round(-g_sb, 2), "x": round(scx, 1), "y": round(scy, 1)})
+                break
+        for oidx in range(sidx + 1, len(string_boxes)):
+            otxt, otb, oslid = string_boxes[oidx]
+            if oslid == slid_s and _rect_gap(stb, otb) < -0.05:
+                string_over_silk.append({"pair": [stxt, otxt], "other_kind": "string", "silk_layer_id": slid_s, "x": round(scx, 1), "y": round(scy, 1)})
+        for dtxt, dtb, dslid, _, _ in boxes:
+            if dslid == slid_s and _rect_gap(stb, dtb) < -0.05:
+                string_over_silk.append({"pair": [stxt, dtxt], "other_kind": "designator", "silk_layer_id": slid_s, "x": round(scx, 1), "y": round(scy, 1)})
+
+    string_total_issues = len(string_over_pad) + len(string_over_via) + len(string_over_silk) + len(string_over_body)
     total_issues = (
         len(over_pad)
         + len(over_via)
@@ -405,10 +465,14 @@ def audit_silkscreen_quality(
         + len(over_body)
         + len(too_far)
         + len(misattributed)
+        + string_total_issues
     )
     return {
         "checked_designators": len(boxes),
+        "checked_strings": len(string_boxes),
+        "outside_board_legends": outside_board_legends,
         "total_issues": total_issues,
+        "string_total_issues": string_total_issues,
         "silk_over_pad": over_pad,
         "silk_over_via": over_via,
         "silk_off_board": off_board,
@@ -421,6 +485,10 @@ def audit_silkscreen_quality(
         "silk_text_over_other_body": over_body,
         "silk_too_far": too_far,
         "silk_misattributed": misattributed,
+        "string_over_pad": string_over_pad,
+        "string_over_via": string_over_via,
+        "string_over_silk": string_over_silk,
+        "string_over_body": string_over_body,
     }
 
 
@@ -616,6 +684,7 @@ def run_production_signoff(
     stackup_roles: dict[int | str, str] | None = None,
     diff_pairs: list[Any] | None = None,
     timing_groups: list[dict[str, Any]] | None = None,
+    strict_3d: bool = False,
 ) -> dict[str, Any]:
     """Execute the fourth-order hardware sign-off suite (including 6–12L stackup roles, diff-pair coupling & timing groups)."""
     resolved_layer_roles = resolve_pcb_layer_roles(pcb, stackup_roles=stackup_roles)
@@ -1022,6 +1091,50 @@ def run_production_signoff(
             item["y"],
             f"Designator '{item['designator']}' sits outside its own span and closer to neighbor {item['riding_on']} ({item['dist_other_mil']} mil vs {item['dist_own_mil']} mil).",
             "Run `agent-eda pcb-silk` to snap the designator back onto its own component span (use yellow-arc flush corridor if vertical gap is tight).",
+        )
+    for item in silk_rep.get("string_over_pad", [])[:5]:
+        add(
+            "S4_SILK_STRING_OVER_PAD",
+            "error",
+            item["text"],
+            item["x"],
+            item["y"],
+            f"Functional STRING '{item['text']}' overlaps pad of {item['hit_component']} ({item['overlap_mil']} mil).",
+            "Move standalone functional silkscreen labels into open soldermask space (Stage C after routing & pour).",
+            code="SILK_STRING_OVER_PAD",
+        )
+    for item in silk_rep.get("string_over_via", [])[:5]:
+        add(
+            "S4_SILK_STRING_OVER_VIA",
+            "warning",
+            item["text"],
+            item["x"],
+            item["y"],
+            f"Functional STRING '{item['text']}' overlaps via ring at {item['via_xy']}.",
+            "Move standalone functional silkscreen labels clear of via rings.",
+            code="SILK_STRING_OVER_VIA",
+        )
+    for item in silk_rep.get("string_over_silk", [])[:5]:
+        add(
+            "S4_SILK_STRING_OVER_SILK",
+            "warning",
+            f"{item['pair'][0]} / {item['pair'][1]}",
+            item["x"],
+            item["y"],
+            f"Functional STRING '{item['pair'][0]}' collides with {item['other_kind']} '{item['pair'][1]}' on L{item['silk_layer_id']}.",
+            "Separate overlapping functional silkscreen strings and designators.",
+            code="SILK_STRING_OVER_SILK",
+        )
+    for item in silk_rep.get("string_over_body", [])[:5]:
+        add(
+            "S4_SILK_STRING_OVER_BODY",
+            "warning",
+            f"{item['text']} -> {item['hit_component']}",
+            item["x"],
+            item["y"],
+            f"Functional STRING '{item['text']}' overlaps component {item['hit_component']} body/silkbox ({item['overlap_mil']} mil).",
+            "Place standalone functional silkscreen labels outside component bodies and white frames.",
+            code="SILK_STRING_OVER_BODY",
         )
 
     # --- Gate S5: Pour Interlayer Anchor & Ground-Stitch Coverage ---
@@ -1518,6 +1631,11 @@ def run_production_signoff(
     for p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix in p21_rep_so["findings"]:
         add("P21_PLACEMENT_DFM_CRAFTSMANSHIP", p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix, code="P21_PLACEMENT_DFM")
 
+    # --- Gate P26: 100% 3D Standardization, BOM Fragmentation & Anonymous Power Nets (Wave 7.7) ---
+    p26_rep_so = audit_part_standardization_p26(pcb, strict_3d=strict_3d)
+    for p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix in p26_rep_so["findings"]:
+        add("P26_PART_STANDARDIZATION_AND_3D", p26_sev, p26_item, p26_x, p26_y, p26_msg, p26_fix, code="P26_PART_STANDARDIZATION_AND_3D")
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -1560,6 +1678,7 @@ def run_production_signoff(
             "timing_groups_checked": timing_group_rep_s7["groups_checked"],
             "timing_group_errors": timing_group_rep_s7["error_count"],
             "placement_dfm_p21": p21_rep_so["summary"],
+            "part_standardization_p26": p26_rep_so["summary"],
         },
         "resolved_layer_roles": {str(k): v for k, v in sorted(resolved_layer_roles.items())},
         "diff_pair_coupling_metrics": s7_diff_pairs,
@@ -1573,6 +1692,8 @@ def run_production_signoff(
         "series_bus_paths": series_bus_paths,
         "silkscreen_metrics": {
             "checked": silk_rep["checked_designators"],
+            "checked_strings": silk_rep["checked_strings"],
+            "outside_board_legends": silk_rep["outside_board_legends"],
             "over_pad": len(silk_rep["silk_over_pad"]),
             "over_via": len(silk_rep["silk_over_via"]),
             "off_board": len(silk_rep["silk_off_board"]),
@@ -1581,6 +1702,11 @@ def run_production_signoff(
             "over_body": len(silk_rep.get("silk_over_body", [])),
             "too_far": len(silk_rep["silk_too_far"]),
             "misattributed": len(silk_rep.get("silk_misattributed", [])),
+            "string_over_pad": len(silk_rep["string_over_pad"]),
+            "string_over_via": len(silk_rep["string_over_via"]),
+            "string_over_silk": len(silk_rep["string_over_silk"]),
+            "string_over_body": len(silk_rep["string_over_body"]),
+            "string_total_issues": silk_rep["string_total_issues"],
         },
         "findings": findings,
     }
@@ -2291,6 +2417,7 @@ def run_signoff_file(
     stackup_roles: dict[int | str, str] | None = None,
     diff_pairs: list[Any] | None = None,
     timing_groups: list[dict[str, Any]] | None = None,
+    strict_3d: bool = False,
 ) -> dict[str, Any]:
     """Load `.eprj3` / `.epro2` / `.epcb2`, run fourth-order sign-off, and optionally emit multi-layer SVG."""
     docs = load_project_docs(project_path)
@@ -2301,6 +2428,7 @@ def run_signoff_file(
         stackup_roles=stackup_roles,
         diff_pairs=diff_pairs,
         timing_groups=timing_groups,
+        strict_3d=strict_3d,
     )
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
