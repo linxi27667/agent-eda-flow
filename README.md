@@ -12,22 +12,22 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
-[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.7-0E6B47.svg)](#一wave-75--77-五大关键跃升)
+[![Milestone](https://img.shields.io/badge/Milestone-Wave_7.8-0E6B47.svg)](#一wave-75--78-六大关键跃升)
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（协议基线 `v2.0.0` · 当前里程碑 **`Wave 7.7`** · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（协议基线 `v2.0.0` · 当前里程碑 **`Wave 7.8`** · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
 
 - **去黑盒架构（「真眼 · 真尺 · 铁闸」）**：已于 `v7.0` 物理移除全部 **12 个废弃自动布局/布线/寻优求解器**（净减 **`70,820`** 行旧代码，历史 `auto-layout` / `pcb-place` / `pcb-route` 调用固定返回退出码 `2` 并引导切回自主路径）。决策权 100% 归工程师与 Agent：
   1. **真眼（感知与真机 WebGPU 3D 直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema **`47/47/47`** 零违例）+ 嘉立创专业版伴生扩展 **`v4.0.0`**（[`extension/`](extension/README.md)）+ **Wave 7.5.1 真机 WebGPU 4 视角 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）**。
-  2. **真尺（零黑盒 14 模式确定性 CAD 制图尺子）**：原理图侧 `sch-compose` / `eda_sch_compose` 实现 0-Token 紧凑 Bento 子框排布与跨框语义标签解耦；PCB 侧 `pcb-ruler` / `eda_pcb_ruler` 提供 `place_array`、`place_relative`、`via_pockets`、`qfn_escape`、`diff_pair`、`diff_bundle`、`bga_fanout`、`corridor`、`bus_river`、`power_fanout`、`via_fence`、`prune_redundant`、`gloss` 与 `bundle_inspect`。
+  2. **真尺（零黑盒 19 模式确定性 CAD 制图尺子）**：原理图侧 `sch-compose` / `eda_sch_compose` 实现 0-Token 紧凑 Bento 子框排布、跨框语义标签解耦与 Wave 7.8 声明式 `links` 引脚挂接；PCB 侧 `pcb-ruler` / `eda_pcb_ruler` 提供 `place_array`、`place_relative`、`via_pockets`、`qfn_escape`、`diff_pair`、`diff_bundle`、`bga_fanout`、`corridor`、`bus_river`、`power_fanout`、`via_fence`、`prune_redundant`、`gloss`、`bundle_inspect` 及 Wave 7.8 新增 `rounded45_pair`、`round_tune`、`check_channels`、`near_fanout`、`return_stitch`。
   3. **铁闸（四重硬门禁与原生真机验收）**：原理图 `G_SCH1..19`（含 `G_SCH17` 空白框、`G_SCH18` 穿虚线框、`G_SCH19` 交叉/绕环）→ PCB **`P1..P26`**（含三层包络/白框防粘连与独立 `STRING` `S4` 碰撞 `P21`、圆角边缘连接器 `P22`、工艺健康画像 `P23–P25`、**100% 3D 标准化/BOM 碎片化/匿名电源网 `P26 --strict-3d`** 与双面可焊性 + 高件焊接阴影）→ RS-274X/Excellon 实铜矢量 LVS（需可选 `geometry` 依赖）→ 嘉立创 EDA 专业版原生 `sch-drc` / `pcb-drc` 重铺铜核验。
 - **工程读写零外部运行时依赖**：`pyproject.toml` `dependencies = []`，纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`）；`lceda-pro` 桌面 CLI 仅用于 `SYS_LIB` 真引脚内省、原件同步、重铺铜、3D/2D 高清截图、`sch-drc`/`pcb-drc` 与 Gerber/BOM/CPL 导出，严禁调用客户端自动布局/自动布线。
 - **双模式知识自适应**：已挂载 [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md)（16 篇硬件实战手册）时按知识库 + 项目规则画；无知识库时仅凭仓内文档与 `lcsc-pins` 真引脚查表即可独立作业。
 
 ---
 
-## 一、Wave 7.5 → 7.7 五大关键跃升
+## 一、Wave 7.5 → 7.8 六大关键跃升
 
 | 里程碑 | 核心能力跃升 | 实证与回归结果 |
 | :--- | :--- | :--- |
@@ -35,7 +35,8 @@
 | **`Wave 7.5.1`** (`a29ff7b`) | **真机 WebGPU 3D 与 9 标杆校准**：4 视角真机 WebGPU 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）；OBB SAT / 空心连接器腔体豁免 / `L11` 闭合与 `P17`/`P22` 对齐 **9 块开源标杆板**（主标杆 `立创·Candis-ESP32S31`）；新增工匠原语 `via_tented`（`-1000`）/`fills`/`silk_texts`/`hide_designators` 与 `place_relative`。 | 3D 视角稳定可读，复杂连接器腔体零误报。 |
 | **`Wave 7.6`** (`58d0394`) | **跨板尺子、护栏铺铜与止损铁律**：`via_pockets` / `prune_redundant` / `qfn_escape` + P4 阻焊坝守卫；`outer_layer_gnd_pour: "guarded"` 护栏外层 GND 铺铜（`PROHIBIT ["COPPER","POUR"]` 退让高速差分 `18 mil` / 晶振 `20 mil`，`keep_island: false`）；修复 `eprj3` `L010`/`L008`/`D010`；确立**连续 3 轮 `<1%` 平台期止损铁律**。 | `ESP32-P4+C6` 满铺铜达成 `0` 死铜 / `0` 碎铜 / `0` 孤岛。 |
 | **`Wave 7.6.1`** (`bb43ad1`) | **双面可焊性硬门禁与高件焊接阴影**：双面逐焊盘 OBB **`solderability_pad_clearance`**（跨面 `L12` TH ↔ 背面 SMD `<6.0 mil` 硬错，豁免 ±135° RF Y 型共享焊盘）与 **`tall_connector_solder_shadow`**（`<8.0 mil` 告警）。 | **9/9 开源标杆板对比 `58d0394` 全部 `delta = +0` 零回归**（`sp=0E`, `sh=0`）。 |
-| **`Wave 7.7`** | **100% 器件 3D 标准化、`P26`、独立 `STRING` 丝印硬门禁、白框防粘连与两阶段丝印/纯净红铜规范**：① `passive-3d.js` 绑定 13 套开源标杆板实证官方 3D 模型（`0201–1206` R/C 与 `L0201/L0402/L0603`），`--live` 优先走 `SYS_LIB` 水化阻容感；② 新增 **`P26_PART_STANDARDIZATION_AND_3D`**（`--strict-3d` 硬拦缺失 3D、BOM 封装碎片化与 `$1N*`/`$2N*` 匿名电源/开关网）；③ 升级 `S4`（`P21` + `signoff_engine`）将全部 `layer_id in {3,4}` 独立功能 `STRING` 纳入压盘/压孔/压框/互撞检查（豁免板外图例与 `JLCJLC*`）；④ `P21` 补齐白框 `silk_bbox` 贴死/微交叠分级告警；⑤ 固化**两阶段丝印流程（Stage A→B→C）**与 **`Candis` 纯净红铜双色高亮规范**。 | 5 块满 3D 标杆板全部 **`100.0%` 命中**；真机 `V4.1.128` WebGPU 实拍验证 **`0402/0603/0805` `8/8` 真实 3D 实体（零空焊盘）**；`eprj3 153/153 + 90/90`。 |
+| **`Wave 7.7`** (`48623eb`) | **100% 器件 3D 标准化、`P26`、独立 `STRING` 丝印硬门禁、白框防粘连与两阶段丝印/纯净红铜规范**：① `passive-3d.js` 绑定 13 套开源标杆板实证官方 3D 模型（`0201–1206` R/C 与 `L0201/L0402/L0603`），`--live` 优先走 `SYS_LIB` 水化阻容感；② 新增 **`P26_PART_STANDARDIZATION_AND_3D`**（`--strict-3d` 硬拦缺失 3D、BOM 封装碎片化与 `$1N*`/`$2N*` 匿名电源/开关网）；③ 升级 `S4`（`P21` + `signoff_engine`）将全部 `layer_id in {3,4}` 独立功能 `STRING` 纳入压盘/压孔/压框/互撞检查（豁免板外图例与 `JLCJLC*`）；④ `P21` 补齐白框 `silk_bbox` 贴死/微交叠分级告警；⑤ 固化**两阶段丝印流程（Stage A→B→C）**与 **`Candis` 纯净红铜双色高亮规范**。 | 5 块满 3D 标杆板全部 **`100.0%` 命中**；真机 `V4.1.128` WebGPU 实拍验证 **`0402/0603/0805` `8/8` 真实 3D 实体（零空焊盘）**；`eprj3 153/153 + 90/90`。 |
+| **`Wave 7.8`** | **洁净室吸收官方开源 `easyeda-enhanced-pcb-skill` / `easyeda-enhanced-schematic-skill` 精华（零黑盒 · 47 MCP 冻结 · `pcb-ruler` 14→19 模式）**：① **`hs_diff_geometry.py`**：同心圆弧 45° 拐角与差分对（共享圆心）、真圆顶相切圆弧绕线（禁平顶）+ 并行通道联合调长、有序路径双向局部窗口采样（`via_stagger`/`station_delta`）、同组同层/Type-C `A6-B6` 桥接检查、`<90°` 锐角切线审计；② **`fanout_channel_gate.py`**：解析圆弧/椭圆盘精确铜距、1:1 离线镜像原生 `ClearanceError`（`11.8 mil` 板边 + `PROHIBIT` 重叠 + `Track↔Via`）、非累加连续净宽尺子、贴盘避障扇出门禁、`<=26 mil` 回流地孔优选；③ **`corridor_power_audit.py`**：RS-274X 实铜参考层投影回流走廊（接 `tapeout_signoff`）、IPC-2221 支路电流/IR 压降预算、四线开尔文防劫持审查；④ **`sch_links_guard.py`**：`sch-compose/v1` 声明式 `links` 引脚支路扩展 + 滤波顺序/Type-C 双 CC/USB `VBUS` 浪涌/晶振负载拓扑防呆（接 `sch-audit`）。 | `ruff 0`、`MCP=47`、新增 4 模块 AST 零黑盒、`+66` 新单测与集成测全绿，全量 `pytest` 零失败。 |
 
 ### `Candis-ESP32S31` 纯净红铜双色高亮标准（Wave 7.7）
 

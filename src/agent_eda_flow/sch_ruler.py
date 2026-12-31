@@ -3436,6 +3436,10 @@ def compose_schematic_design(
     """Compile an `agent-eda-flow/sch-compose/v1` spec into a standard `draw-sch` design dict."""
     if not isinstance(spec, dict):
         raise ValueError("sch-compose spec must be a JSON object")
+    if spec.get("links"):
+        from .sch_links_guard import expand_pin_links
+
+        spec = expand_pin_links(spec)
     strict = bool(spec.get("strict", True))
     grid = int(spec.get("grid", 10))
     if grid <= 0 or grid % 5 != 0:

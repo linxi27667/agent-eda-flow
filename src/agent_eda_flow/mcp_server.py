@@ -153,7 +153,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_ruler",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 14 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout with P4 dam guard), 'via_fence' (coplanar/perimeter shielding ground via fence with P4 dam guard), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG), 'place_array' (explicit IPC-7351 component array & zero-collision silkscreen ruler), 'place_relative' (explicit relative assembly ruler snapping refs to N/S/E/W of an anchor_ref using real OBB body/silk envelopes), 'via_pockets' (deterministic spatial scan for open single & paired diff via pockets), 'prune_redundant' (Union-Find connectivity-preserving zero-loss redundant track/via pruner), and 'qfn_escape' (deterministic QFN/LQFP odd/even two-row staggered outward fanout). Outputs draw-pcb JSON fragments and exact board obstacle collision checks.",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 19 modes: 'diff_pair', 'bga_fanout', 'corridor', 'bus_river', 'diff_bundle', 'power_fanout', 'via_fence', 'gloss', 'bundle_inspect', 'place_array', 'place_relative', 'via_pockets', 'prune_redundant', 'qfn_escape', plus Wave 7.8 'rounded45_pair' (concentric tangent-arc diff pair), 'round_tune' (true round-crest & joint parallel-lane length tuning), 'check_channels' (contiguous net-width capacity), 'near_fanout' (near-pad obstacle-safe escape-via search & audit gate), and 'return_stitch' (shared GND return-via placement within 26 mil). Outputs draw-pcb JSON fragments and exact collision checks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -174,6 +174,11 @@ TOOLS: list[dict[str, Any]] = [
                         "via_pockets",
                         "prune_redundant",
                         "qfn_escape",
+                        "rounded45_pair",
+                        "round_tune",
+                        "check_channels",
+                        "near_fanout",
+                        "return_stitch",
                     ],
                     "description": "Deterministic drafting ruler mode",
                 },

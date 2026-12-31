@@ -1027,6 +1027,25 @@ def verify_tapeout_package(
                         except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError,GEOSException) as exc:
                             unmeasured_gates.append("FAB_PLANE_PLAN_UNRESOLVED")
                             add("FAB_PLANE_PLAN_UNRESOLVED","warning","plane plan",0,0,str(exc))
+                        try:
+                            from .corridor_power_audit import audit_artwork_return_corridor
+
+                            hs_nets_rc = sorted({
+                                str(tr.net).strip()
+                                for tr in pcb.tracks
+                                if tr.net and any(k in str(tr.net).upper() for k in ("USB", "ETH", "TX", "RX", "MIPI", "HDMI", "PCIE", "SDIO", "DQS", "CLK", "DIFF"))
+                            })
+                            ref_planes_rc = {
+                                int(lid): geom
+                                for lid, geom in copper.items()
+                                if int(lid) != 1 and int(lid) != 2 and geom is not None
+                            }
+                            if hs_nets_rc and ref_planes_rc:
+                                artwork["return_corridor_w78"] = audit_artwork_return_corridor(
+                                    pcb, ref_planes_rc, hs_nets_rc
+                                )
+                        except (ImportError, ValueError, KeyError, TypeError, AttributeError, GEOSException):
+                            pass
                     if copper is not None and detail_path and conflicts:
                         from .diff_engine import write_artwork_details
                         artwork["details"] = write_artwork_details(detail_path, pcb, copper, conflicts, reference)

@@ -420,6 +420,10 @@ def audit_enet_data(
     errors.extend(pinmux_res["errors"])
     warnings.extend(pinmux_res["warnings"])
 
+    from .sch_links_guard import audit_rc_and_interface_topology
+
+    topology_review = audit_rc_and_interface_topology(enet)
+
     return {
         "passed": len(errors) == 0,
         "summary": {
@@ -432,6 +436,7 @@ def audit_enet_data(
             "warning_count": len(warnings),
         },
         "pinmux": pinmux_res,
+        "topology_review": topology_review,
         "errors": errors,
         "warnings": warnings,
     }
