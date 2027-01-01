@@ -32,11 +32,24 @@ from .eprj3_bridge import (
     run_full_eprj3_gates,
 )
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
+from .fab_cost_audit import (
+    DEFAULT_EXTENDED_FEE_CNY,
+    audit_fab_cost,
+    format_fab_cost_text,
+    render_fab_cost_html,
+)
 from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_from_file
 from .mcp_installer import SUPPORTED_MCP_CLIENTS, install_mcp_config
+from .mcp_quickstart import (
+    ALL_ACCEPTED_CLIENTS as QUICKSTART_ACCEPTED_CLIENTS,
+)
+from .mcp_quickstart import (
+    format_mcp_quickstart_text,
+    init_mcp_quickstart,
+)
 from .mcp_server import TOOLS as MCP_TOOLS
 from .mcp_server import run_mcp_stdio
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
@@ -608,6 +621,48 @@ def main(argv: list[str] | None = None) -> int:
     p_mcpi.add_argument("--server-name", default="agent-eda-flow", help="MCP server key name")
     p_mcpi.add_argument("--dry-run", action="store_true", help="Preview config changes without writing to disk")
     p_mcpi.add_argument("--json", action="store_true")
+
+    p_imcp = sub.add_parser(
+        "init-mcp",
+        help="30-second zero-friction MCP environment doctor & client configurator (claude/cursor/codex/antigravity/windsurf/all; default --dry-run, pass --apply to write with .bak backup)",
+    )
+    p_imcp.add_argument(
+        "--client",
+        choices=[*QUICKSTART_ACCEPTED_CLIENTS, "all"],
+        default="all",
+        help="Target MCP client (default: all)",
+    )
+    p_imcp.add_argument("--apply", action="store_true", help="Write merged MCP config to disk (automatically creates .bak backup if file exists)")
+    p_imcp.add_argument("--dry-run", action="store_true", help="Preview copy-pasteable JSON/TOML without writing (default when --apply is omitted)")
+    p_imcp.add_argument("--config-path", default=None, help="Optional explicit config file override (single client only)")
+    p_imcp.add_argument("--server-name", default="agent-eda-flow", help="MCP server key name (default: agent-eda-flow)")
+    p_imcp.add_argument("--executable", default=None, help="Optional portable executable override for MCP command")
+    p_imcp.add_argument("--no-port-probe", action="store_true", help="Skip loopback TCP port checks for EasyEDA Pro")
+    p_imcp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_fc = sub.add_parser(
+        "fab-cost",
+        help="JLCPCB free-prototyping redline & SMT cost-saving auditor (.eprj3/.epro2/Gerber.zip/BOM.csv/CPL.csv + zero-CDN HTML report)",
+    )
+    p_fc.add_argument("input_path", nargs="?", default=None, help="Optional positional path to .eprj3/.epro2/Gerber.zip/BOM.csv/CPL.csv")
+    p_fc.add_argument("--path", default=None, help="Path to .eprj3 folder, .epro2 archive, Gerber.zip, BOM.csv, or CPL.csv")
+    p_fc.add_argument("--project", default=None, help="Explicit .eprj3/.epro2/.epcb2 project path")
+    p_fc.add_argument("--gerber", default=None, help="Explicit Gerber ZIP or folder path")
+    p_fc.add_argument("--bom", default=None, help="Explicit BOM CSV/TSV path")
+    p_fc.add_argument("--cpl", default=None, help="Explicit CPL CSV/TSV path")
+    p_fc.add_argument("--pcb-title", default=None, help="Optional PCB document title in multi-PCB archives")
+    p_fc.add_argument("--thickness", type=float, default=1.6, help="Declared PCB thickness in mm (default: 1.6)")
+    p_fc.add_argument("--mask", default="green", help="Solder mask color (default: green; supports matte_black/绿油/哑黑)")
+    p_fc.add_argument("--material", default="FR-4", help="PCB substrate material (default: FR-4)")
+    p_fc.add_argument("--finish", default=None, help="Surface finish override (HASL / ENIG; default auto by layer tier)")
+    p_fc.add_argument("--copper-oz", type=float, default=1.0, help="Outer copper weight in oz (default: 1.0)")
+    p_fc.add_argument("--qty", type=int, default=5, help="Prototype batch quantity for cost estimation (default: 5)")
+    p_fc.add_argument("--extended-fee", type=float, default=DEFAULT_EXTENDED_FEE_CNY, help="SMT extended part feeder fee in CNY/SKU (default: 15.0)")
+    p_fc.add_argument("--castellated", action="store_true", help="Explicitly declare castellated half-holes")
+    p_fc.add_argument("--gold-fingers", action="store_true", help="Explicitly declare gold fingers / beveled edge")
+    p_fc.add_argument("--blind-buried", action="store_true", help="Explicitly declare blind/buried vias")
+    p_fc.add_argument("--html", default=None, help="Optional output path for zero-CDN Swiss Engineering HTML cost audit report")
+    p_fc.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_rm = sub.add_parser("roadmap", help="Print progress-first 3-way entry map, canonical 6-phase path, rule mode, compact JSON contracts & module map")
     p_rm.add_argument("--path", "--project", dest="project_path", default=None, help="Optional existing .eprj3/.epro2 path to assess progress first and skip completed stages")
@@ -1370,6 +1425,63 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(mi_res, ensure_ascii=False, indent=2))
         return 0 if mi_res.get("ok") else 1
+
+    if args.cmd == "init-mcp":
+        eff_apply = bool(args.apply) and not bool(args.dry_run)
+        try:
+            qs_res = init_mcp_quickstart(
+                args.client,
+                apply=eff_apply,
+                server_name=args.server_name,
+                config_path=Path(args.config_path) if args.config_path else None,
+                executable_override=args.executable,
+                probe_ports=(not bool(args.no_port_probe)),
+            )
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(qs_res, ensure_ascii=False, indent=2))
+        else:
+            print(format_mcp_quickstart_text(qs_res))
+        return 0 if qs_res.get("ok") else 1
+
+    if args.cmd == "fab-cost":
+        eff_path = args.path or args.input_path
+        try:
+            fc_res = audit_fab_cost(
+                path=Path(eff_path) if eff_path else None,
+                project_path=Path(args.project) if args.project else None,
+                gerber_path=Path(args.gerber) if args.gerber else None,
+                bom_path=Path(args.bom) if args.bom else None,
+                cpl_path=Path(args.cpl) if args.cpl else None,
+                pcb_title=args.pcb_title,
+                board_thickness_mm=args.thickness,
+                solder_mask_color=args.mask,
+                material=args.material,
+                surface_finish=args.finish,
+                copper_oz=args.copper_oz,
+                qty=args.qty,
+                extended_fee_cny=args.extended_fee,
+                has_castellated=(True if args.castellated else None),
+                has_gold_fingers=(True if args.gold_fingers else None),
+                has_blind_buried=(True if args.blind_buried else None),
+            )
+            if args.html:
+                html_out = Path(args.html)
+                html_out.parent.mkdir(parents=True, exist_ok=True)
+                html_out.write_text(render_fab_cost_html(fc_res), encoding="utf-8")
+                fc_res["html_report"] = str(html_out.resolve())
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(fc_res, ensure_ascii=False, indent=2))
+        else:
+            print(format_fab_cost_text(fc_res))
+            if fc_res.get("html_report"):
+                print(f"\nHTML Report : {fc_res['html_report']}")
+        return 0
 
     if args.cmd == "roadmap":
         rm_res = build_agent_roadmap(

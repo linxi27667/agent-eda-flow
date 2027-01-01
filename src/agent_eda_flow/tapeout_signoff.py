@@ -1816,6 +1816,41 @@ def run_tapeout_signoff_file(
         "reason": review_3d_reason or None,
     }
     summary["review_3d_status"] = review_3d_status
+    # Optional lossless JLCPCB free-prototyping & SMT cost-saving enhancement (never mutates verdict/findings)
+    try:
+        from .fab_cost_audit import audit_fab_cost_from_parsed
+
+        fc_report = audit_fab_cost_from_parsed(
+            pcb,
+            s1_enet,
+            fab_pkg=fab,
+            board_title=pcb.title or proj_p.name,
+            sources=[f"project:{proj_p.name}"],
+        )
+        fc_sum = fc_report["summary"]
+        report["fab_cost"] = {
+            "free_coupon_eligible": fc_sum["free_coupon_eligible"],
+            "free_coupon_verdict": fc_sum["free_coupon_verdict"],
+            "free_coupon_tier": fc_sum["free_coupon_tier"],
+            "board_size_mm": fc_sum["board_size_mm"],
+            "layer_count": fc_sum["layer_count"],
+            "smt_sides": fc_sum["smt_sides"],
+            "basic_lines": fc_sum["basic_lines"],
+            "extended_lines": fc_sum["extended_lines"],
+            "hand_solder_lines": fc_sum["hand_solder_lines"],
+            "extended_feeder_fee_cny": fc_sum["extended_feeder_fee_cny"],
+            "basic_swap_count": fc_sum["basic_swap_count"],
+            "defragmentation_groups": fc_sum["defragmentation_groups"],
+            "savings_actions_count": fc_sum["savings_actions_count"],
+            "order_current_cny_range": fc_sum["order_current_cny_range"],
+            "order_potential_savings_cny_range": fc_sum["order_potential_savings_cny_range"],
+            "per_board_current_cny_range": fc_sum["per_board_current_cny_range"],
+            "per_board_optimized_cny_range": fc_sum["per_board_optimized_cny_range"],
+        }
+        summary["fab_cost_free_coupon"] = fc_sum["free_coupon_verdict"]
+        summary["fab_cost_potential_savings_cny_range"] = fc_sum["order_potential_savings_cny_range"]
+    except Exception:
+        pass
     if native_batch or release_check:
         from .native_batch import bind_evidence
         bind_evidence(report,proj_p,fab,native_batch,revision,release_check,self_test_golden)
