@@ -3,35 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>agent-eda-flow · Wave 7.8 Hardware Monograph &amp; 5-Board 3D/2D Showcase</title>
+<title>agent-eda-flow · Wave 7.8 Interactive Multi-Layer PCB Explorer &amp; 5-Board Showcase</title>
 <style>
 :root {
+  /* Dark Precision Workbench Tokens */
+  --dark-bg: #0B0E12;
+  --dark-nav: #0D1117;
+  --dark-panel: #12171F;
+  --dark-panel-2: #171D26;
+  --dark-border: #252D38;
+  --dark-border-hi: #3B4656;
+  --dark-ink: #F1F5F9;
+  --dark-body: #CBD5E1;
+  --dark-muted: #94A3B8;
+
+  /* Light Lab Editorial Tokens */
   --bg: #F6F5F0;
   --surface: #FFFFFF;
   --surface-alt: #EFECE4;
   --surface-subtle: #F9F8F4;
   --border: #DFDDD4;
   --border-strong: #C9C5B8;
-  --stage: #121519;
   --ink: #141517;
   --ink-body: #3C4047;
-  --ink-muted: #666B75;
+  --ink-muted: #616773;
+
+  /* Shared Hardware Accents */
   --accent: #0E6B47;
+  --accent-bright: #10B981;
   --accent-hover: #0B5538;
   --accent-tint: #EAF5EF;
   --accent-line: #B7DEC9;
-  --copper: #9A5B13;
+  --copper: #B46918;
   --copper-tint: #FAF3E8;
   --copper-line: #E5CFAF;
-  --crimson: #B42318;
-  --crimson-tint: #FEF2F2;
-  --crimson-line: #FECACA;
+
   --sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html { scroll-behavior: smooth; overflow-x: clip; }
+html { overflow-x: clip; }
 body {
   margin: 0;
   background: var(--bg);
@@ -46,84 +58,369 @@ body {
 .num { font-variant-numeric: tabular-nums; }
 a { color: inherit; text-decoration: none; }
 button { font-family: inherit; cursor: pointer; }
+img { display: block; max-width: 100%; }
 
-.container { max-width: 1280px; margin: 0 auto; padding: 0 24px; }
+.container { max-width: 1360px; margin: 0 auto; padding: 0 24px; }
 
-/* Sticky 56px Topbar */
+/* Sticky 56px Dark Precision Topbar */
 .topbar {
-  position: sticky; top: 0; z-index: 40; height: 56px;
-  background: #F6F5F0; border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 50; height: 56px;
+  background: var(--dark-nav); border-bottom: 1px solid var(--dark-border);
 }
 .topbar-inner {
-  height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 14px;
 }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex-shrink: 0; white-space: nowrap; }
 .brand-mark {
-  width: 24px; height: 24px; border-radius: 4px; background: var(--ink); color: #FFFFFF;
+  width: 26px; height: 26px; border-radius: 5px; background: var(--accent-bright); color: #052E16;
   display: inline-flex; align-items: center; justify-content: center;
-  font-family: var(--mono); font-size: 11px; font-weight: 700;
+  font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: -0.02em;
 }
-.brand-name { font-size: 15px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
+.brand-name { font-size: 15px; font-weight: 700; color: var(--dark-ink); letter-spacing: -0.01em; }
 .ver-chip {
-  font-family: var(--mono); font-size: 12px; color: var(--accent);
-  background: var(--accent-tint); border: 1px solid var(--accent-line);
+  font-family: var(--mono); font-size: 12px; color: #6EE7B7;
+  background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.34);
   border-radius: 4px; padding: 1px 7px; white-space: nowrap; flex-shrink: 0;
 }
-.nav-links { display: flex; align-items: center; gap: 18px; overflow-x: auto; min-width: 0; }
+.nav-links { display: flex; align-items: center; gap: 16px; overflow-x: auto; min-width: 0; }
 .nav-links a {
-  font-size: 13px; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0;
-  padding: 4px 0; border-bottom: 2px solid transparent;
+  font-size: 13px; color: var(--dark-muted); white-space: nowrap; flex-shrink: 0;
+  padding: 4px 0; border-bottom: 2px solid transparent; transition: color 0.15s, border-color 0.15s;
 }
-.nav-links a:hover { color: var(--ink); border-bottom-color: var(--ink); }
+.nav-links a:hover { color: var(--dark-ink); border-bottom-color: var(--accent-bright); }
 .top-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  height: 32px; padding: 0 12px; border-radius: 4px;
+  height: 34px; padding: 0 13px; border-radius: 5px;
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
-  font-size: 12px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
+  font-size: 13px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
 }
 .btn:hover { background: var(--surface-subtle); border-color: var(--ink); }
+.btn-dark {
+  background: var(--dark-panel-2); border-color: var(--dark-border-hi); color: var(--dark-ink);
+  height: 32px; font-size: 12px; padding: 0 11px;
+}
+.btn-dark:hover { background: #202937; border-color: #64748B; }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
 .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn-emerald {
+  background: var(--accent-bright); border-color: var(--accent-bright); color: #052E16; font-weight: 700;
+}
+.btn-emerald:hover { background: #34D399; border-color: #34D399; }
 
-/* Hero */
-.hero { padding: 40px 0 28px; border-bottom: 1px solid var(--border); }
+/* Dark Hero Section */
+.hero {
+  background-color: var(--dark-bg);
+  background-image: radial-gradient(rgba(148,163,184,0.12) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border-bottom: 1px solid var(--dark-border);
+  padding: 40px 0 36px;
+  color: var(--dark-body);
+}
+.hero-grid {
+  display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 28px; align-items: center;
+}
+.hero-grid > * { min-width: 0; max-width: 100%; }
 .hero-kicker {
-  display: inline-block; font-family: var(--mono); font-size: 12px; color: var(--copper);
-  background: var(--copper-tint); border: 1px solid var(--copper-line);
-  border-radius: 4px; padding: 2px 8px; margin-bottom: 12px;
+  display: inline-block; font-family: var(--mono); font-size: 12px; color: #FCD34D;
+  background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.34);
+  border-radius: 4px; padding: 2px 9px; margin-bottom: 14px;
 }
 .hero-title {
-  margin: 0 0 10px; font-size: clamp(26px, 3.4vw, 38px); line-height: 1.2;
-  color: var(--ink); font-weight: 700; letter-spacing: -0.02em;
+  margin: 0 0 12px; font-size: clamp(26px, 3.2vw, 40px); line-height: 1.18;
+  color: var(--dark-ink); font-weight: 700; letter-spacing: -0.02em;
 }
-.hero-sub { margin: 0 0 20px; max-width: 820px; font-size: 15px; color: var(--ink-body); }
+.hero-sub { margin: 0 0 22px; font-size: 14.5px; color: var(--dark-body); line-height: 1.7; max-width: 640px; }
 .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; }
-.kpi-strip {
+.hero-kpis {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--border); border-radius: 6px; background: var(--surface); overflow: hidden;
+  border: 1px solid var(--dark-border); border-radius: 6px; background: rgba(18,23,31,0.92); overflow: hidden;
 }
-.kpi-cell { padding: 14px 16px; border-right: 1px solid var(--border); min-width: 0; }
-.kpi-cell:last-child { border-right: none; }
-.kpi-val {
+.hkpi { padding: 12px 13px; border-right: 1px solid var(--dark-border); min-width: 0; }
+.hkpi:last-child { border-right: none; }
+.hkpi-v {
   font-family: var(--mono); font-variant-numeric: tabular-nums;
-  font-size: 20px; font-weight: 700; color: var(--ink); line-height: 1.25;
+  font-size: 19px; font-weight: 700; color: var(--dark-ink); line-height: 1.2;
 }
-.kpi-val.pass { color: var(--accent); }
-.kpi-lbl { margin-top: 4px; font-size: 12px; color: var(--ink-muted); }
+.hkpi-v.ok { color: #34D399; }
+.hkpi-l { margin-top: 4px; font-size: 12px; color: var(--dark-muted); line-height: 1.35; }
 
-/* Section */
-.section { padding: 40px 0; border-bottom: 1px solid var(--border); }
-.section:last-of-type { border-bottom: none; }
-.sec-head { margin-bottom: 20px; }
+/* Hero Interactive Preview Card */
+.hero-card {
+  background: var(--dark-panel); border: 1px solid var(--dark-border); border-radius: 8px;
+  overflow: hidden; display: flex; flex-direction: column; min-width: 0;
+}
+.hc-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px; border-bottom: 1px solid var(--dark-border); background: #0E131A;
+  overflow-x: auto;
+}
+.hc-tabs { display: flex; gap: 6px; min-width: 0; }
+.hc-tab {
+  padding: 4px 10px; border-radius: 4px; border: 1px solid var(--dark-border-hi);
+  background: transparent; color: var(--dark-muted); font-size: 12px; font-weight: 600;
+  min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.hc-tab:hover { color: var(--dark-ink); border-color: #64748B; }
+.hc-tab.active { background: var(--accent-bright); border-color: var(--accent-bright); color: #052E16; }
+.hc-viewport {
+  position: relative; background: #070A0F; aspect-ratio: 16 / 10.6;
+  display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: zoom-in;
+}
+.hc-viewport img { width: 100%; height: 100%; object-fit: contain; padding: 6px; }
+.hc-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 12px; border-top: 1px solid var(--dark-border); background: #0E131A;
+  font-size: 12px; color: var(--dark-muted);
+}
+.hc-foot strong { color: #6EE7B7; font-family: var(--mono); }
+
+/* Dark Explorer Section (#explorer) */
+.section-dark {
+  background: #0F141B; border-bottom: 1px solid var(--dark-border);
+  padding: 36px 0 42px; color: var(--dark-body);
+}
+.sec-head { margin-bottom: 18px; }
 .sec-num { font-family: var(--mono); font-size: 12px; color: var(--copper); letter-spacing: 0.04em; }
-.sec-title { margin: 4px 0 6px; font-size: 22px; color: var(--ink); font-weight: 700; }
-.sec-desc { margin: 0; max-width: 820px; font-size: 14px; color: var(--ink-muted); }
+.section-dark .sec-num { color: #FBBF24; }
+.sec-title { margin: 4px 0 6px; font-size: 22px; color: var(--ink); font-weight: 700; letter-spacing: -0.01em; }
+.section-dark .sec-title { color: var(--dark-ink); }
+.sec-desc { margin: 0; max-width: 860px; font-size: 13.5px; color: var(--ink-muted); }
+.section-dark .sec-desc { color: var(--dark-muted); }
 
-/* Board Switcher Tabs */
-.tab-bar {
-  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;
+/* PCB Viewer Styles (pcb-viewer.js) */
+.hero code, .section-dark code {
+  background: rgba(148,163,184,0.16); color: #E2E8F0; border: 1px solid rgba(148,163,184,0.22);
 }
+.pv-root {
+  background: #0A0E14; border: 1px solid var(--dark-border); border-radius: 8px;
+  overflow: hidden; display: flex; flex-direction: column; min-width: 0; max-width: 100%;
+}
+.pv-root:fullscreen { border-radius: 0; border: none; height: 100vh; }
+.pv-board-strip {
+  display: flex; gap: 8px; padding: 10px 12px; background: #0E131A;
+  border-bottom: 1px solid var(--dark-border); overflow-x: auto;
+}
+.pv-board-btn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 7px 12px; border-radius: 5px; border: 1px solid var(--dark-border);
+  background: #141A23; color: var(--dark-body); text-align: left;
+  min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.pv-board-btn:hover { border-color: #64748B; color: var(--dark-ink); }
+.pv-board-btn.active { border-color: var(--accent-bright); background: rgba(16,185,129,0.12); color: var(--dark-ink); }
+.pv-board-name { font-size: 13px; font-weight: 700; }
+.pv-board-meta { font-size: 12px; color: var(--dark-muted); }
+.pv-btag { font-style: normal; font-weight: 700; }
+.pv-btag.ok { color: #34D399; }
+.pv-btag.wip { color: #FBBF24; }
+
+.pv-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; background: #12171F; border-bottom: 1px solid var(--dark-border);
+}
+.pv-tb-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pv-tb-btn {
+  height: 29px; padding: 0 10px; border-radius: 4px;
+  border: 1px solid var(--dark-border-hi); background: #1A222E; color: var(--dark-body);
+  font-size: 12px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
+}
+.pv-tb-btn:hover { border-color: #94A3B8; color: #FFFFFF; }
+.pv-tb-btn.active { background: #263445; border-color: #38BDF8; color: #E0F2FE; }
+.pv-tb-accent { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.5); color: #6EE7B7; }
+.pv-tb-accent.active { background: var(--accent-bright); border-color: var(--accent-bright); color: #052E16; }
+.pv-scrubber { width: 108px; accent-color: var(--accent-bright); cursor: pointer; }
+
+.pv-main {
+  display: grid; grid-template-columns: minmax(0, 1fr) 320px; height: 590px;
+}
+.pv-main > * { min-width: 0; max-width: 100%; }
+.pv-root:fullscreen .pv-main { flex: 1; height: auto; min-height: 0; }
+.pv-stage {
+  position: relative; background: #070A0F; min-width: 0; height: 100%; overflow: hidden;
+  border-right: 1px solid var(--dark-border);
+}
+.pv-stage canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+.pv-overlay {
+  position: absolute; inset: 0; background: rgba(7,10,15,0.82);
+  display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 4;
+}
+.pv-overlay[hidden] { display: none; }
+.pv-ov-box {
+  display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+  background: #141A23; border: 1px solid var(--dark-border-hi); border-radius: 6px;
+  color: var(--dark-ink); font-size: 13px;
+}
+
+.pv-side { display: flex; flex-direction: column; background: #0F141B; min-width: 0; height: 100%; overflow: hidden; }
+.pv-root:fullscreen .pv-side { max-height: none; }
+.pv-side-tabs {
+  display: grid; grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid var(--dark-border); background: #12171F;
+}
+.pv-stab {
+  height: 36px; border: none; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--dark-muted); font-size: 12.5px; font-weight: 600;
+  white-space: nowrap;
+}
+.pv-stab:hover { color: var(--dark-ink); }
+.pv-stab.active { color: #6EE7B7; border-bottom-color: var(--accent-bright); background: rgba(16,185,129,0.06); }
+.pv-side-body {
+  padding: 12px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 10px;
+}
+.pv-sec-lbl { font-size: 12px; font-weight: 700; color: var(--dark-muted); margin-top: 2px; }
+.pv-preset-row, .pv-cat-row, .pv-chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.pv-chip, .pv-cat-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 4px; border: 1px solid var(--dark-border-hi);
+  background: #171E28; color: var(--dark-body); font-size: 12px; font-weight: 600;
+  min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.pv-chip:hover, .pv-cat-btn:hover { border-color: #94A3B8; color: #FFFFFF; }
+.pv-cat-btn.active { border-color: #FFFFFF; background: #263140; color: #FFFFFF; }
+.pv-cat-btn em { font-style: normal; color: var(--dark-muted); font-size: 11px; }
+.pv-cdot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+
+.pv-stack-viz {
+  display: flex; flex-direction: column; gap: 3px; padding: 6px;
+  background: #0A0E14; border: 1px solid var(--dark-border); border-radius: 4px;
+}
+.pv-stack-bar { height: 7px; border: none; border-radius: 2px; width: 100%; opacity: 0.92; }
+.pv-stack-bar:hover { opacity: 1; outline: 1px solid #FFFFFF; }
+
+.pv-layer-list { display: flex; flex-direction: column; gap: 4px; }
+.pv-layer-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 5px 8px; border: 1px solid var(--dark-border); border-radius: 4px; background: #141A23;
+}
+.pv-layer-row.off { opacity: 0.5; }
+.pv-layer-chk { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; cursor: pointer; }
+.pv-ldot { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+.pv-lname { font-size: 12px; color: var(--dark-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-lcnt { font-size: 11.5px; color: var(--dark-muted); white-space: nowrap; }
+.pv-solo-btn {
+  padding: 2px 6px; border-radius: 3px; border: 1px solid var(--dark-border-hi);
+  background: transparent; color: var(--dark-muted); font-size: 11px; font-weight: 600; flex-shrink: 0;
+}
+.pv-solo-btn:hover { color: #FFFFFF; border-color: #FFFFFF; }
+
+.pv-opt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.pv-opt-chk {
+  display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dark-body);
+  padding: 4px 6px; border: 1px solid var(--dark-border); border-radius: 4px; background: #141A23; cursor: pointer;
+}
+.pv-search {
+  width: 100%; height: 32px; padding: 0 10px; border-radius: 4px;
+  border: 1px solid var(--dark-border-hi); background: #0A0E14; color: var(--dark-ink);
+  font-size: 12.5px; font-family: var(--sans);
+}
+.pv-search:focus { outline: none; border-color: var(--accent-bright); }
+.pv-list-head { font-size: 11.5px; color: var(--dark-muted); }
+.pv-list { display: flex; flex-direction: column; gap: 4px; }
+.pv-list-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-radius: 4px; border: 1px solid var(--dark-border);
+  background: #141A23; color: var(--dark-body); text-align: left; width: 100%;
+}
+.pv-list-row:hover { border-color: #64748B; color: #FFFFFF; }
+.pv-list-row.active { border-color: var(--accent-bright); background: rgba(16,185,129,0.14); color: #FFFFFF; }
+.pv-list-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.pv-list-name small { color: var(--dark-muted); font-weight: 400; }
+.pv-list-meta { font-size: 11.5px; color: var(--dark-muted); white-space: nowrap; flex-shrink: 0; }
+.pv-empty { font-size: 12.5px; color: var(--dark-muted); padding: 14px 4px; text-align: center; }
+
+.pv-detail-card {
+  border: 1px solid rgba(16,185,129,0.45); border-radius: 5px;
+  background: rgba(16,185,129,0.08); padding: 10px; display: flex; flex-direction: column; gap: 6px;
+}
+.pv-detail-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: #6EE7B7; font-weight: 700; }
+.pv-mini-btn { border: none; background: transparent; color: var(--dark-muted); font-size: 16px; line-height: 1; padding: 0 4px; }
+.pv-mini-btn:hover { color: #FFFFFF; }
+.pv-detail-title { font-size: 14px; font-weight: 700; color: #FFFFFF; word-break: break-all; }
+.pv-detail-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+.pv-detail-grid > div { padding: 5px 7px; border: 1px solid var(--dark-border); border-radius: 4px; background: #0E131A; }
+.pv-detail-grid span { display: block; font-size: 11px; color: var(--dark-muted); }
+.pv-detail-grid strong { font-size: 12.5px; color: #FFFFFF; }
+.pv-detail-sub { font-size: 12px; color: var(--dark-body); line-height: 1.45; }
+.pv-lchip {
+  font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 3px;
+  border: 1px solid var(--dark-border-hi); background: #0E131A;
+}
+.pv-net-chip {
+  font-size: 11.5px; padding: 2px 6px; border-radius: 3px;
+  border: 1px solid var(--dark-border-hi); background: #141A23; color: #6EE7B7;
+}
+.pv-net-chip:hover { border-color: #6EE7B7; }
+
+.pv-telemetry {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 12px; background: #0E131A; border-top: 1px solid var(--dark-border);
+  font-size: 12px; color: var(--dark-muted);
+}
+.pv-tel-main { color: #E2E8F0; font-weight: 600; }
+
+/* Light Lab Editorial Sections */
+.section { padding: 44px 0; border-bottom: 1px solid var(--border); }
+.section:last-of-type { border-bottom: none; }
+
+/* Section 02: Before/After Split-Curtain Slider */
+.split-2 { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.split-2 > * { min-width: 0; max-width: 100%; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 18px; min-width: 0; }
+.ba-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.ba-toggle { display: flex; gap: 6px; }
+.seg-btn {
+  padding: 5px 12px; border-radius: 4px; border: 1px solid var(--border-strong);
+  background: var(--surface-subtle); color: var(--ink-body); font-size: 12.5px; font-weight: 600;
+  white-space: nowrap; flex-shrink: 0;
+}
+.seg-btn.active { background: var(--ink); border-color: var(--ink); color: #FFFFFF; }
+.ba-stage {
+  position: relative; width: 100%; overflow: hidden; border-radius: 6px;
+  border: 1px solid #252D38; background: #080B10; touch-action: none; user-select: none; cursor: ew-resize;
+}
+.ba-stage img { width: 100%; height: auto; display: block; pointer-events: none; }
+.ba-after { position: absolute; inset: 0; overflow: hidden; clip-path: inset(0 0 0 50%); }
+.ba-handle {
+  position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #FFFFFF;
+  transform: translateX(-1px); pointer-events: none;
+}
+.ba-knob {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 34px; height: 34px; border-radius: 50%; background: var(--accent-bright);
+  border: 2px solid #FFFFFF; color: #052E16; font-weight: 800; font-size: 13px;
+  display: flex; align-items: center; justify-content: center;
+}
+.ba-tag {
+  position: absolute; bottom: 10px; padding: 3px 8px; border-radius: 4px;
+  background: rgba(11,14,18,0.88); border: 1px solid rgba(255,255,255,0.24);
+  color: #FFFFFF; font-family: var(--mono); font-size: 11px; font-weight: 700; pointer-events: none;
+}
+.ba-tag.left { left: 10px; }
+.ba-tag.right { right: 10px; color: #6EE7B7; border-color: rgba(16,185,129,0.5); }
+.ba-range-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 12px; color: var(--ink-muted); }
+.ba-range-row input { flex: 1; accent-color: var(--accent); cursor: pointer; }
+
+.swatch-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.swatch-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle);
+}
+.swatch-chip { width: 22px; height: 22px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.22); flex-shrink: 0; }
+.swatch-hex { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--ink); min-width: 68px; }
+.swatch-role { font-size: 12.5px; color: var(--ink-body); }
+.figure-box {
+  background: #0B0F14; border: 1px solid #2A2F36; border-radius: 6px; overflow: hidden; cursor: zoom-in;
+}
+.figure-box img { display: block; width: 100%; height: auto; }
+.figure-cap {
+  padding: 9px 12px; background: var(--surface-subtle); border-top: 1px solid var(--border);
+  font-size: 12.5px; color: var(--ink-muted);
+}
+
+/* Section 03: 5-Board Workbench */
+.tab-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .tab-btn {
   padding: 7px 14px; border-radius: 4px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--ink-body); font-size: 13px; font-weight: 600;
@@ -131,22 +428,17 @@ button { font-family: inherit; cursor: pointer; }
 }
 .tab-btn:hover { border-color: var(--ink); color: var(--ink); }
 .tab-btn.active { background: var(--ink); border-color: var(--ink); color: #FFFFFF; }
-
-/* Optical Workbench Grid */
-.workbench {
-  display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
-  gap: 16px; align-items: stretch;
-}
+.workbench { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(310px, 1fr); gap: 16px; align-items: stretch; }
+.workbench > * { min-width: 0; max-width: 100%; }
 .stage-frame {
-  background: var(--stage); border: 1px solid #2A2F36; border-radius: 6px;
+  background: #0C1016; border: 1px solid #2A2F36; border-radius: 6px;
   display: flex; flex-direction: column; overflow: hidden; min-width: 0;
 }
 .stage-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 10px 12px; border-bottom: 1px solid #262B31; background: #181C21;
-  overflow-x: auto;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
+  padding: 9px 12px; border-bottom: 1px solid #262B31; background: #141920;
 }
-.view-tabs { display: flex; gap: 6px; min-width: 0; }
+.view-tabs { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .view-btn {
   padding: 4px 10px; border-radius: 4px; border: 1px solid #353B43;
   background: transparent; color: #C5CBD3; font-size: 12px; font-weight: 600;
@@ -154,82 +446,70 @@ button { font-family: inherit; cursor: pointer; }
 }
 .view-btn:hover { border-color: #7D8694; color: #FFFFFF; }
 .view-btn.active { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
-.stage-meta {
-  font-family: var(--mono); font-size: 12px; color: #9BA3AF;
-  white-space: nowrap; flex-shrink: 0;
-}
+.stage-meta { font-family: var(--mono); font-size: 12px; color: #9BA3AF; white-space: nowrap; flex-shrink: 0; }
 .stage-canvas {
-  position: relative; flex: 1; min-height: 360px; display: flex; align-items: center; justify-content: center;
-  padding: 12px; cursor: zoom-in;
-  background-color: var(--stage);
+  position: relative; flex: 1; min-height: 380px; display: flex; align-items: center; justify-content: center;
+  padding: 12px; cursor: zoom-in; background-color: #0C1016;
   background-image:
-    linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
+    linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
   background-size: 28px 28px;
 }
-.stage-canvas img {
-  display: block; max-width: 100%; max-height: 500px; width: auto; height: auto;
-  border-radius: 3px; object-fit: contain;
-}
+.stage-canvas img { max-width: 100%; max-height: 510px; width: auto; height: auto; border-radius: 3px; object-fit: contain; }
 .stage-foot {
-  padding: 8px 12px; border-top: 1px solid #262B31; background: #181C21;
-  display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  font-size: 12px; color: #9BA3AF;
+  padding: 8px 12px; border-top: 1px solid #262B31; background: #141920;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12px; color: #9BA3AF;
 }
-
-/* Spec Plate */
 .spec-plate {
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
-  padding: 18px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+  padding: 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0;
 }
 .spec-title { margin: 0; font-size: 18px; color: var(--ink); font-weight: 700; }
 .spec-subtitle { margin: 2px 0 0; font-size: 13px; color: var(--ink-muted); }
-.spec-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
-}
-.spec-cell {
-  padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
-  background: var(--surface-subtle); min-width: 0;
-}
+.spec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+.spec-cell { padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--surface-subtle); min-width: 0; }
 .spec-cell:nth-child(2n) { border-right: none; }
 .spec-cell:nth-last-child(-n+2) { border-bottom: none; }
 .spec-k { font-size: 11px; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.03em; }
-.spec-v {
-  font-family: var(--mono); font-variant-numeric: tabular-nums;
-  font-size: 13px; font-weight: 700; color: var(--ink); margin-top: 2px; word-break: break-word;
-}
+.spec-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12.5px; font-weight: 700; color: var(--ink); margin-top: 2px; word-break: break-word; }
 .spec-v.ok { color: var(--accent); }
 .spec-v.warn { color: var(--copper); }
-.note-box {
-  padding: 10px 12px; border-radius: 4px; border: 1px solid var(--accent-line);
-  background: var(--accent-tint); font-size: 12.5px; color: var(--ink-body);
-}
-.note-box.boundary {
-  border-color: var(--copper-line); background: var(--copper-tint);
-}
-.note-box strong { color: var(--ink); }
-
-/* 5-Card Thumb Strip */
-.thumb-grid {
-  margin-top: 16px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px;
-}
+.note-box { padding: 10px 12px; border-radius: 4px; border: 1px solid var(--accent-line); background: var(--accent-tint); font-size: 12.5px; color: var(--ink-body); }
+.note-box.boundary { border-color: var(--copper-line); background: var(--copper-tint); }
+.thumb-grid { margin-top: 16px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
 .thumb-card {
   border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
   overflow: hidden; text-align: left; padding: 0; display: flex; flex-direction: column; min-width: 0;
 }
 .thumb-card:hover { border-color: var(--ink); }
 .thumb-card.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.thumb-img-wrap {
-  background: var(--stage); aspect-ratio: 16 / 10; display: flex; align-items: center; justify-content: center;
-  overflow: hidden;
-}
-.thumb-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.thumb-body { padding: 10px 12px; }
+.thumb-img-wrap { background: #0C1016; aspect-ratio: 16 / 10; overflow: hidden; }
+.thumb-img-wrap img { width: 100%; height: 100%; object-fit: cover; }
+.thumb-body { padding: 9px 11px; }
 .thumb-name { font-size: 13px; font-weight: 700; color: var(--ink); }
 .thumb-meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-muted); margin-top: 2px; }
 
-/* Wave Evolution 3x2 */
+/* Section 04: Schematic Gallery + 3-Pillar Architecture */
+.sch-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.sch-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden; cursor: zoom-in; padding: 0; text-align: left;
+}
+.sch-card:hover { border-color: var(--accent); }
+.sch-thumb { background: #FAF9F6; aspect-ratio: 1.42 / 1; overflow: hidden; border-bottom: 1px solid var(--border); }
+.sch-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.sch-cap { padding: 9px 11px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.sch-cap small { display: block; font-weight: 400; color: var(--ink-muted); margin-top: 2px; font-size: 12px; }
+.pipe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.pipe-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 16px; }
+.pipe-card h3 { margin: 0 0 8px; font-size: 15px; color: var(--ink); }
+.pipe-card p { margin: 0; font-size: 13px; color: var(--ink-body); }
+code {
+  font-family: var(--mono); font-size: 12px; background: var(--surface-alt);
+  padding: 0 4px; border-radius: 3px; color: var(--ink);
+}
+
+/* Section 05: Wave Evolution 3x2 */
 .wave-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .wave-card {
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 16px;
@@ -243,41 +523,8 @@ button { font-family: inherit; cursor: pointer; }
 .wave-card h3 { margin: 0; font-size: 15px; color: var(--ink); }
 .wave-card ul { margin: 0; padding-left: 16px; font-size: 13px; color: var(--ink-body); }
 .wave-card li { margin-bottom: 5px; }
-.wave-card code {
-  font-family: var(--mono); font-size: 12px; background: var(--surface-alt);
-  padding: 0 4px; border-radius: 3px; color: var(--ink);
-}
 
-/* Palette + Guarded Pour */
-.split-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 16px; align-items: start; }
-.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 18px; min-width: 0; }
-.swatch-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.swatch-row {
-  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
-  border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle);
-}
-.swatch-chip {
-  width: 24px; height: 24px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.22); flex-shrink: 0;
-}
-.swatch-hex { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--ink); min-width: 72px; }
-.swatch-role { font-size: 13px; color: var(--ink-body); }
-.figure-box {
-  background: var(--stage); border: 1px solid #2A2F36; border-radius: 6px; overflow: hidden;
-  cursor: zoom-in;
-}
-.figure-box img { display: block; width: 100%; height: auto; }
-.figure-cap {
-  padding: 10px 12px; background: var(--surface); border-top: 1px solid var(--border);
-  font-size: 12.5px; color: var(--ink-muted);
-}
-
-/* Pipeline 3-Col */
-.pipe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.pipe-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 16px; }
-.pipe-card h3 { margin: 0 0 8px; font-size: 15px; color: var(--ink); }
-.pipe-card p { margin: 0; font-size: 13px; color: var(--ink-body); }
-
-/* Tables */
+/* Tables & Deliverables */
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
@@ -285,56 +532,93 @@ thead th { background: var(--surface-alt); color: var(--ink); font-weight: 700; 
 tbody tr:last-child td { border-bottom: none; }
 .badge {
   display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 700;
-  padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+  padding: 2px 7px; border-radius: 4px; white-space: nowrap;
 }
 .badge-pass { background: var(--accent-tint); color: var(--accent); border: 1px solid var(--accent-line); }
 .badge-wip { background: var(--copper-tint); color: var(--copper); border: 1px solid var(--copper-line); }
 .badge-hist { background: var(--surface-alt); color: var(--ink-muted); border: 1px solid var(--border-strong); }
-.badge-err { background: var(--crimson-tint); color: var(--crimson); border: 1px solid var(--crimson-line); }
 
-.deliver-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.deliver-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .deliver-card {
   display: block; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px;
 }
 .deliver-card:hover { border-color: var(--accent); }
-.deliver-card .mono { font-size: 13px; font-weight: 700; color: var(--ink); }
-.deliver-card p { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-muted); }
+.deliver-card .mono { font-size: 13px; font-weight: 700; color: var(--ink); word-break: break-word; }
+.deliver-card p { margin: 5px 0 0; font-size: 12.5px; color: var(--ink-muted); }
 
-/* Lightbox Modal */
+/* Optical Zoom Lightbox */
 .modal {
-  position: fixed; inset: 0; z-index: 90; background: rgba(12, 14, 18, 0.92);
-  display: none; align-items: center; justify-content: center; padding: 20px;
+  position: fixed; inset: 0; z-index: 100; background: rgba(7,10,15,0.95);
+  display: none; flex-direction: column;
 }
 .modal.open { display: flex; }
-.modal-inner { max-width: 96vw; max-height: 94vh; display: flex; flex-direction: column; gap: 10px; }
-.modal-inner img { max-width: 94vw; max-height: 82vh; width: auto; height: auto; object-fit: contain; border-radius: 4px; }
-.modal-bar {
-  display: flex; justify-content: space-between; align-items: center; gap: 16px; color: #E5E7EB; font-size: 13px;
+.modal-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 16px; background: #0E131A; border-bottom: 1px solid var(--dark-border);
+  color: var(--dark-ink); font-size: 13px;
 }
-.modal-close {
-  border: 1px solid #4B5563; background: #1F2937; color: #FFFFFF;
-  border-radius: 4px; padding: 4px 12px; font-size: 12px;
+.modal-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.modal-stage {
+  position: relative; flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  cursor: zoom-in; touch-action: none;
 }
+.modal-stage img {
+  max-width: 94vw; max-height: 82vh; width: auto; height: auto; object-fit: contain;
+  transform-origin: center center; transition: transform 0.08s ease-out; user-select: none; pointer-events: none;
+}
+.modal-nav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 40px; height: 48px; border-radius: 5px;
+  border: 1px solid var(--dark-border-hi); background: rgba(14,19,26,0.85); color: #FFFFFF;
+  font-size: 20px; z-index: 2;
+}
+.modal-nav:hover { background: var(--accent); border-color: var(--accent); }
+.modal-nav.prev { left: 16px; }
+.modal-nav.next { right: 16px; }
+.modal-nav[hidden] { display: none; }
 
-.footer { padding: 28px 0 40px; font-size: 12.5px; color: var(--ink-muted); }
+.footer { background: var(--dark-nav); border-top: 1px solid var(--dark-border); padding: 24px 0 32px; font-size: 12.5px; color: var(--dark-muted); }
 .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 
-@media (max-width: 980px) {
-  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .kpi-cell:nth-child(2n) { border-right: none; }
-  .kpi-cell:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
+@media (max-width: 1120px) {
+  .hero-grid { grid-template-columns: 1fr; }
+  .pv-main { grid-template-columns: 1fr; height: auto; }
+  .pv-stage { height: 440px; border-right: none; border-bottom: 1px solid var(--dark-border); }
+  .pv-side { height: auto; max-height: 460px; }
   .workbench, .split-2 { grid-template-columns: 1fr; }
+  .sch-grid, .deliver-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 920px) {
+  .hero-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hkpi:nth-child(2n) { border-right: none; }
+  .hkpi:nth-child(-n+2) { border-bottom: 1px solid var(--dark-border); }
   .thumb-grid, .wave-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pipe-grid, .deliver-grid { grid-template-columns: 1fr; }
+  .pipe-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
-  .container { padding: 0 14px; }
-  .nav-links { display: none; }
-  .thumb-grid, .wave-grid { grid-template-columns: 1fr; }
-  .stage-canvas { min-height: 240px; }
+  .container { padding: 0 12px; }
+  .topbar-inner { gap: 8px; }
+  .brand-name { font-size: 13.5px; }
+  .ver-chip, .nav-links, .hc-bar > span { display: none; }
+  .top-actions .btn { padding: 0 9px; font-size: 11.5px; height: 30px; }
+  .hero { padding: 22px 0 20px; }
+  .hero-title { font-size: 24px; line-height: 1.24; }
+  .hero-sub { font-size: 13.5px; }
+  .hero-actions .btn { font-size: 12px; height: 32px; padding: 0 10px; }
+  .hkpi { padding: 10px; }
+  .hkpi-v { font-size: 17px; }
+  .sec-title { font-size: 19px; }
+  .pv-stage { height: 320px; }
+  .pv-scrubber { width: 76px; }
+  .pv-board-btn { padding: 6px 9px; }
+  .pv-board-name { font-size: 12px; }
+  .pv-board-meta { font-size: 11px; }
+  .thumb-grid, .wave-grid, .sch-grid, .deliver-grid { grid-template-columns: 1fr; }
   .spec-grid { grid-template-columns: 1fr; }
   .spec-cell { border-right: none; }
   .spec-cell:nth-last-child(2) { border-bottom: 1px solid var(--border); }
+  .stage-canvas { min-height: 240px; }
+  .ba-tag { font-size: 10px; padding: 2px 5px; }
 }
 </style>
 </head>
@@ -345,65 +629,175 @@ tbody tr:last-child td { border-bottom: none; }
     <a class="brand" href="#top">
       <span class="brand-mark">AE</span>
       <span class="brand-name">agent-eda-flow</span>
-      <span class="ver-chip">Wave 7.8 · v2.0.0</span>
+      <span class="ver-chip">Wave 7.8</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
-      <a href="#workbench" data-zh="实板展台" data-en="Showcase">实板展台</a>
-      <a href="#evolution" data-zh="技术跃升" data-en="Wave 7.5–7.8">技术跃升</a>
-      <a href="#palette" data-zh="配色与3D" data-en="Palette &amp; 3D">配色与3D</a>
-      <a href="#workflow" data-zh="去黑盒架构" data-en="Architecture">去黑盒架构</a>
-      <a href="#boundaries" data-zh="诚实边界" data-en="Boundaries">诚实边界</a>
-      <a href="#benchmark" data-zh="门禁与验收" data-en="Verification">门禁与验收</a>
+      <a href="#explorer" data-zh="全线透视台" data-en="Trace Explorer">全线透视台</a>
+      <a href="#compare" data-zh="3D 抛光拉帘" data-en="3D Slider">3D 抛光拉帘</a>
+      <a href="#workbench" data-zh="五板实拍" data-en="5-Board Gallery">五板实拍</a>
+      <a href="#workflow" data-zh="原理图与架构" data-en="Schematics">原理图与架构</a>
+      <a href="#evolution" data-zh="版本演进" data-en="Wave 7.5–7.8">版本演进</a>
+      <a href="#boundaries" data-zh="边界与门禁" data-en="Verification">边界与门禁</a>
     </nav>
     <div class="top-actions">
-      <button id="lang-toggle" class="btn" type="button" aria-label="Toggle language">EN / 中文</button>
-      <a class="btn btn-primary" href="https://github.com/linxi27667/agent-eda-flow" target="_blank" rel="noopener">GitHub</a>
+      <button id="lang-toggle" class="btn btn-dark" type="button">EN / 中文</button>
+      <a class="btn btn-emerald" style="height:32px;font-size:12px;padding:0 12px;" href="https://github.com/linxi27667/agent-eda-flow" target="_blank" rel="noopener">GitHub</a>
     </div>
   </div>
 </header>
 
 <main id="top">
+  <!-- Hero -->
   <section class="hero">
-    <div class="container">
-      <span class="hero-kicker" data-zh="#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源" data-en="#JLCPCB EDA AI Contest · Tooling Track · MIT License">#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源</span>
-      <h1 class="hero-title" data-zh="Wave 7.8 零黑盒自主画板底座与五板真机 3D/2D 展台" data-en="Wave 7.8 Zero-Black-Box EDA Base &amp; 5-Board Native 3D/2D Showcase">Wave 7.8 零黑盒自主画板底座与五板真机 3D/2D 展台</h1>
-      <p class="hero-sub" data-zh="面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的 19 模式确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以 100% 真实 3D 标准化、真机 WebGPU 3D、可焊性与原生 DRC 对齐门禁、RS-274X 实铜 LVS 及回流走廊投影闭环验真。" data-en="19-mode deterministic drafting rulers, 47 active MCP tools, and the .eext v4.0.0 companion extension for AI Agents and EasyEDA Pro (.eprj3 / .epro2). All 12 legacy auto-solvers are removed; every board closes through 100% passive 3D standardization, native WebGPU 3D, solderability &amp; native-DRC parity gates, Shapely RS-274X copper LVS, and return-corridor projection.">面向 AI Agent 与嘉立创 EDA 专业版（.eprj3 / .epro2）的 19 模式确定性制图尺子、47 现役 MCP 工具与 .eext v4.0.0 伴生扩展。决策权完全归工程师与 Agent：物理移除 12 个旧黑盒自动求解器，以 100% 真实 3D 标准化、真机 WebGPU 3D、可焊性与原生 DRC 对齐门禁、RS-274X 实铜 LVS 及回流走廊投影闭环验真。</p>
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="#workbench" data-zh="浏览 5 块实板 3D/2D 展台" data-en="Explore 5-Board 3D/2D Workbench">浏览 5 块实板 3D/2D 展台</a>
-        <a class="btn" href="https://github.com/linxi27667/agent-eda-flow/blob/main/README.md" target="_blank" rel="noopener" data-zh="阅读中文 README" data-en="Chinese README">阅读中文 README</a>
-        <a class="btn" href="https://github.com/linxi27667/agent-eda-flow/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener" data-zh="验收台账 ACCEPTANCE" data-en="ACCEPTANCE Table">验收台账 ACCEPTANCE</a>
+    <div class="container hero-grid">
+      <div>
+        <span class="hero-kicker" data-zh="#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源" data-en="#JLCPCB EDA AI Contest · Tooling Track · MIT License">#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源</span>
+        <h1 class="hero-title" data-zh="看得见每一根走线的零黑盒 AI 自主画板展台" data-en="Zero-Black-Box AI PCB Base &amp; Full-Trace Interactive Showcase">看得见每一根走线的零黑盒 AI 自主画板展台</h1>
+        <p class="hero-sub" data-zh="Wave 7.8 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具与 `.eext v4.0.0` 伴生扩展驱动嘉立创 EDA 专业版（`.eprj3` / `.epro2`）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。" data-en="Wave 7.8 removes all 12 legacy black-box auto-solvers in favor of 19 deterministic drafting rulers, 47 active MCP tools, and the `.eext v4.0.0` companion extension for EasyEDA Pro (`.eprj3` / `.epro2`). Explore all 27,529 real copper tracks and 6,918 vias across 5 boards directly in your browser.">Wave 7.8 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具与 <code>.eext v4.0.0</code> 伴生扩展驱动嘉立创 EDA 专业版（<code>.eprj3</code> / <code>.epro2</code>）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。</p>
+        <div class="hero-actions">
+          <a class="btn btn-emerald" href="#explorer" data-zh="进入全线交互透视台" data-en="Open Full-Trace Explorer">进入全线交互透视台</a>
+          <a class="btn btn-dark" style="height:34px;font-size:13px;" href="#compare" data-zh="拖动 3D 抛光对比" data-en="3D Before/After Slider">拖动 3D 抛光对比</a>
+          <a class="btn btn-dark" style="height:34px;font-size:13px;" href="assets/ibom_titanedge.html" target="_blank" rel="noopener" data-zh="TitanEdge 交互式 iBOM" data-en="TitanEdge iBOM">TitanEdge 交互式 iBOM</a>
+        </div>
+        <div class="hero-kpis">
+          <div class="hkpi">
+            <div class="hkpi-v ok">27,529</div>
+            <div class="hkpi-l" data-zh="可交互真实走线段（5 板全量）" data-en="Interactive Real Copper Tracks">可交互真实走线段（5 板全量）</div>
+          </div>
+          <div class="hkpi">
+            <div class="hkpi-v">6,918</div>
+            <div class="hkpi-l" data-zh="可查验过孔与 1,000+ 网络" data-en="Vias &amp; 1,000+ Real Nets">可查验过孔与 1,000+ 网络</div>
+          </div>
+          <div class="hkpi">
+            <div class="hkpi-v ok">47 · 19</div>
+            <div class="hkpi-l" data-zh="MCP 工具 · 确定性尺子模式" data-en="MCP Tools · Ruler Modes">MCP 工具 · 确定性尺子模式</div>
+          </div>
+          <div class="hkpi">
+            <div class="hkpi-v">0</div>
+            <div class="hkpi-l" data-zh="黑盒自动求解器（-70,820 行）" data-en="Black-Box Solvers (-70.8k LoC)">黑盒自动求解器（-70,820 行）</div>
+          </div>
+        </div>
       </div>
-      <div class="kpi-strip">
-        <div class="kpi-cell">
-          <div class="kpi-val pass">5</div>
-          <div class="kpi-lbl" data-zh="真机 3D/2D 实板展品（+ 1 基线 / 1 压测）" data-en="Verified 3D/2D Boards (+1 baseline / 1 stress)">真机 3D/2D 实板展品（+ 1 基线 / 1 压测）</div>
+
+      <div class="hero-card">
+        <div class="hc-bar">
+          <div id="hero-tabs" class="hc-tabs"></div>
+          <span class="mono" style="font-size:12px;color:#94A3B8;white-space:nowrap;">TitanEdge-S31 6L</span>
         </div>
-        <div class="kpi-cell">
-          <div class="kpi-val">47 / 47 / 47</div>
-          <div class="kpi-lbl" data-zh="OpenAI / Anthropic / Gemini MCP Schema" data-en="OpenAI / Anthropic / Gemini MCP Schema">OpenAI / Anthropic / Gemini MCP Schema</div>
+        <div id="hero-viewport" class="hc-viewport" role="button" tabindex="0" aria-label="Zoom hero image">
+          <img id="hero-img" src="assets/showcase_v78/titanedge_3d_iso.jpg" alt="TitanEdge-S31-4G-NFC 6L 3D Iso">
         </div>
-        <div class="kpi-cell">
-          <div class="kpi-val pass">19 模式</div>
-          <div class="kpi-lbl" data-zh="pcb-ruler 确定性几何尺子（Wave 7.8 +5）" data-en="pcb-ruler Deterministic Modes (Wave 7.8 +5)">pcb-ruler 确定性几何尺子（Wave 7.8 +5）</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-val">0</div>
-          <div class="kpi-lbl" data-zh="黑盒自动布局/布线器（-70,820 行移除）" data-en="Black-Box Auto-Solvers (-70,820 LoC removed)">黑盒自动布局/布线器（-70,820 行移除）</div>
+        <div class="hc-foot">
+          <strong>243/243 100% 3D · 189/189 · 0-DRC</strong>
+          <span data-zh="点击放大光学检视" data-en="Click to zoom">点击放大光学检视</span>
         </div>
       </div>
     </div>
   </section>
 
+  <!-- 01: Full-Trace Interactive Multi-Layer PCB Explorer -->
+  <section id="explorer" class="section-dark">
+    <div class="container">
+      <div class="sec-head">
+        <div class="sec-num">01 / INTERACTIVE FULL-TRACE PCB EXPLORER</div>
+        <h2 class="sec-title" data-zh="全线交互式多层 PCB 透视台（真实 `.epcb2` 全量几何）" data-en="Interactive Multi-Layer PCB Trace Explorer (100% Real `.epcb2` Geometry)">全线交互式多层 PCB 透视台（真实 <code>.epcb2</code> 全量几何）</h2>
+        <p class="sec-desc" data-zh="零外部 CDN、纯 Canvas 2D 空间索引驱动：支持滚轮缩放、拖拽平移、一键翻面、分铜层独显、Candis 原色切换、点击任意走线/焊盘/过孔高亮整网并统计铜长/线宽/过孔、器件搜寻飞定位、以及 6.5 秒布线生长回放。泰山派 12L（20,111 段走线）诚实标注为压测进行中。" data-en="Zero-CDN Canvas 2D viewer backed by a 64×64 spatial grid: zoom/pan/flip, solo any copper layer, switch Candis native colors, click any track/pad/via to trace the full net with exact length/width/via stats, search &amp; fly-to any part, and replay the entire route. TaishanPi 12L (20,111 tracks) is transparently marked WIP.">零外部 CDN、纯 Canvas 2D 空间索引驱动：支持滚轮缩放、拖拽平移、一键翻面、分铜层独显、Candis 原色切换、点击任意走线/焊盘/过孔高亮整网并统计铜长/线宽/过孔、器件搜寻飞定位、以及 6.5 秒布线生长回放。泰山派 12L（20,111 段走线）诚实标注为压测进行中。</p>
+      </div>
+
+      <div id="pv-root" class="pv-root">
+        <div id="pv-board-strip" class="pv-board-strip"></div>
+        <div id="pv-toolbar" class="pv-toolbar"></div>
+        <div class="pv-main">
+          <div id="pv-stage" class="pv-stage">
+            <canvas id="pv-canvas" aria-label="Interactive multi-layer PCB trace canvas"></canvas>
+            <div id="pv-overlay" class="pv-overlay"></div>
+          </div>
+          <aside class="pv-side">
+            <div id="pv-side-tabs" class="pv-side-tabs"></div>
+            <div id="pv-side-body" class="pv-side-body"></div>
+          </aside>
+        </div>
+        <div id="pv-telemetry" class="pv-telemetry"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 02: Interactive 3D Before/After Split-Curtain Slider & Guarded Pour -->
+  <section id="compare" class="section">
+    <div class="container">
+      <div class="sec-head">
+        <div class="sec-num">02 / 3D STANDARDIZATION &amp; COPPER ANATOMY</div>
+        <h2 class="sec-title" data-zh="可拖动 3D 标准化对比拉帘与护栏铺铜解剖" data-en="Interactive 3D Polish Split-Curtain Slider &amp; Guarded Pour Anatomy">可拖动 3D 标准化对比拉帘与护栏铺铜解剖</h2>
+        <p class="sec-desc" data-zh="左右拖动滑块，0 像素误差逐颗比对 `TitanEdge-S31-4G-NFC v1` 在 Wave 7.7 抛光前（缺 163 颗 3D 模型、丝印压盘、无 Mark 点）与抛光后（243/243 100% 真实 3D、S4=0、3× 光学 Mark、原生 0-DRC）的真机 WebGPU 实拍。" data-en="Drag the handle to compare pixel-aligned EasyEDA Pro WebGPU 3D captures of `TitanEdge-S31-4G-NFC v1` before (163 bare pads) and after Wave 7.7 polish (243/243 100% real 3D solids, S4=0, 3× fiducials, native 0-DRC).">左右拖动滑块，0 像素误差逐颗比对 <code>TitanEdge-S31-4G-NFC v1</code> 在 Wave 7.7 抛光前（缺 163 颗 3D 模型、丝印压盘、无 Mark 点）与抛光后（243/243 100% 真实 3D、S4=0、3× 光学 Mark、原生 0-DRC）的真机 WebGPU 实拍。</p>
+      </div>
+
+      <div class="split-2">
+        <div class="panel">
+          <div class="ba-head">
+            <strong style="color:var(--ink);font-size:15px;" data-zh="TitanEdge-S31-4G-NFC v1 · 抛光前后 3D 对比" data-en="TitanEdge-S31-4G-NFC v1 · Before vs After 3D">TitanEdge-S31-4G-NFC v1 · 抛光前后 3D 对比</strong>
+            <div class="ba-toggle">
+              <button type="button" class="seg-btn active" id="ba-top-btn" data-zh="顶面 TOP" data-en="TOP Side">顶面 TOP</button>
+              <button type="button" class="seg-btn" id="ba-bot-btn" data-zh="底面 BOT" data-en="BOT Side">底面 BOT</button>
+            </div>
+          </div>
+          <div id="ba-stage" class="ba-stage" role="group" aria-label="Before and after 3D comparison slider">
+            <img id="ba-img-before" src="assets/showcase_v78/titanedge_top_before.jpg" alt="TitanEdge before Wave 7.7 polish">
+            <div id="ba-after-wrap" class="ba-after">
+              <img id="ba-img-after" src="assets/showcase_v78/titanedge_top_after.jpg" alt="TitanEdge after Wave 7.7 polish">
+            </div>
+            <div id="ba-handle" class="ba-handle"><div class="ba-knob">↔</div></div>
+            <span class="ba-tag left" id="ba-tag-l" data-zh="抛光前 · 缺 163 个 3D 模型" data-en="BEFORE · 163 bare pads">抛光前 · 缺 163 个 3D 模型</span>
+            <span class="ba-tag right" id="ba-tag-r" data-zh="Wave 7.7 后 · 243/243 100% 3D" data-en="AFTER · 243/243 100% 3D">Wave 7.7 后 · 243/243 100% 3D</span>
+          </div>
+          <div class="ba-range-row">
+            <span data-zh="抛光前" data-en="Before">抛光前</span>
+            <input type="range" id="ba-range" min="0" max="100" value="50" aria-label="Split curtain position">
+            <span data-zh="Wave 7.7 后" data-en="After">Wave 7.7 后</span>
+          </div>
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;gap:14px;">
+          <div>
+            <h3 style="margin:0 0 4px;color:var(--ink);font-size:15.5px;" data-zh="Candis 纯净红铜 2 色高亮规范" data-en="Candis Pure Red-Copper 2-Color Palette">Candis 纯净红铜 2 色高亮规范</h3>
+            <p style="margin:0;font-size:12.5px;color:var(--ink-muted);" data-zh="GND 与功率 FILL 均保持 `specialColor = null`，仅突出高速差分与 50Ω RF 射频线，彻底告别花哨色块。" data-en="GND and power FILL keep `specialColor = null`; only HS diff pairs and 50Ω RF traces stand out.">GND 与功率 FILL 均保持 <code>specialColor = null</code>，仅突出高速差分与 50Ω RF 射频线，彻底告别花哨色块。</p>
+            <div class="swatch-list">
+              <div class="swatch-row">
+                <span class="swatch-chip" style="background:#CC1F1A;"></span>
+                <span class="swatch-hex">null</span>
+                <span class="swatch-role" data-zh="GND 与功率 FILL（保持原生红/蓝铜质感）" data-en="GND &amp; power FILL (native red/blue copper)">GND 与功率 FILL（保持原生红/蓝铜质感）</span>
+              </div>
+              <div class="swatch-row">
+                <span class="swatch-chip" style="background:#00FF00;"></span>
+                <span class="swatch-hex">#00FF00</span>
+                <span class="swatch-role" data-zh="高速差分对（USB / MIPI / ETH / CAN）" data-en="HS differential pairs (USB / MIPI / ETH / CAN)">高速差分对（USB / MIPI / ETH / CAN）</span>
+              </div>
+              <div class="swatch-row">
+                <span class="swatch-chip" style="background:#FFFF00;"></span>
+                <span class="swatch-hex">#FFFF00</span>
+                <span class="swatch-role" data-zh="50Ω RF 天线馈线与 π 匹配走线" data-en="50Ω RF antenna feeds &amp; π-matching">50Ω RF 天线馈线与 π 匹配走线</span>
+              </div>
+            </div>
+          </div>
+
+          <figure class="figure-box" style="margin:0;" id="pour-figure" role="button" tabindex="0" aria-label="Zoom guarded pour image">
+            <img src="assets/showcase_v761/esp32p4_guarded_pour.jpg" alt="ESP32-P4+C6 L1 guarded outer GND pour">
+            <figcaption class="figure-cap" data-zh="ESP32-P4+C6 6L V2 · L1 护栏外层 GND 满铺铜（18 mil 差分护栏、20 mil 晶振护栏、0 死铜 / 0 碎铜）。点击放大。" data-en="ESP32-P4+C6 6L V2 · L1 guarded outer GND pour (18 mil HS diff guard, 20 mil XTAL guard, 0 dead/slivers). Click to zoom.">ESP32-P4+C6 6L V2 · L1 护栏外层 GND 满铺铜（18 mil 差分护栏、20 mil 晶振护栏、0 死铜 / 0 碎铜）。点击放大。</figcaption>
+          </figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 03: Five-Board Production 3D/2D & Macro Workbench -->
   <section id="workbench" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">01 / INTERACTIVE SHOWCASE</div>
-        <h2 class="sec-title" data-zh="五块真实量产级 2D/3D 实板交互展台" data-en="Five Verified Production-Grade 2D/3D Boards">五块真实量产级 2D/3D 实板交互展台</h2>
-        <p class="sec-desc" data-zh="全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜与插件/DRC 实拍（共 24 张，单图 <= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。" data-en="All visuals are native EasyEDA Pro V4.1.128 WebGPU 3D, 2D copper, and live plugin/DRC captures (24 assets, <= 350 KB each, EXIF stripped). Click any viewport to inspect full screen.">全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜与插件/DRC 实拍（共 24 张，单图 &lt;= 350 KB 并剥离 EXIF）。点击任意画布可放大全屏查验。</p>
+        <div class="sec-num">03 / 5-BOARD 3D/2D &amp; MACRO SHOWCASE</div>
+        <h2 class="sec-title" data-zh="五块真机验证板 3D / 2D / 4× 微距与 DRC 实拍展台" data-en="Five Verified Boards: 3D, 2D, 4× Macro &amp; Native DRC">五块真机验证板 3D / 2D / 4× 微距与 DRC 实拍展台</h2>
+        <p class="sec-desc" data-zh="全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜、4 象限微距与原生 DRC 实拍（每张图 <= 350 KB、EXIF 已剥离）。点击画布进入 1×–4× 光学缩放平移灯箱，支持 `←` / `→` 切换视角。" data-en="All captures are native EasyEDA Pro V4.1.128 WebGPU 3D, 2D copper, 4-quadrant macros, and native DRC proofs (<= 350 KB, EXIF stripped). Click any viewport for 1×–4× zoom/pan lightbox with `←`/`→` keyboard navigation.">全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜、4 象限微距与原生 DRC 实拍（每张图 &lt;= 350 KB、EXIF 已剥离）。点击画布进入 1×–4× 光学缩放平移灯箱，支持 <code>←</code> / <code>→</code> 切换视角。</p>
       </div>
 
       <div id="board-tabs" class="tab-bar" role="tablist" aria-label="Select Board"></div>
-
       <div class="workbench">
         <div class="stage-frame">
           <div class="stage-bar">
@@ -415,161 +809,125 @@ tbody tr:last-child td { border-bottom: none; }
           </div>
           <div class="stage-foot">
             <span id="stage-caption"></span>
-            <span data-zh="点击画布全屏缩放" data-en="Click viewport to zoom">点击画布全屏缩放</span>
+            <span data-zh="点击画布 1×–4× 放大检视" data-en="Click viewport for 1×–4× zoom">点击画布 1×–4× 放大检视</span>
           </div>
         </div>
         <aside id="spec-plate" class="spec-plate"></aside>
       </div>
-
       <div id="thumb-grid" class="thumb-grid"></div>
     </div>
   </section>
 
+  <!-- 04: Modular Schematic Gallery & Architecture -->
+  <section id="workflow" class="section">
+    <div class="container">
+      <div class="sec-head">
+        <div class="sec-num">04 / SCHEMATICS &amp; ZERO-BLACK-BOX ARCHITECTURE</div>
+        <h2 class="sec-title" data-zh="模块化 0-DRC 原理图画廊与「真眼 · 真尺 · 铁闸」架构" data-en="Modular 0-DRC Schematic Gallery &amp; Eye / Ruler / Gate Architecture">模块化 0-DRC 原理图画廊与「真眼 · 真尺 · 铁闸」架构</h2>
+        <p class="sec-desc" data-zh="实拍 `PocketEdge-S3-Mini v2` 全 4 页原生导出中文模块化原理图（`sch_drc = 0/0/0`，黑色虚线框解耦 + 短标零绕环），点击任意图纸可放大检视。" data-en="Native 4-sheet modular schematic from `PocketEdge-S3-Mini v2` (`sch_drc = 0/0/0`, black-dashed module frames, decoupled short net labels). Click any sheet to inspect at full resolution.">实拍 <code>PocketEdge-S3-Mini v2</code> 全 4 页原生导出中文模块化原理图（<code>sch_drc = 0/0/0</code>，黑色虚线框解耦 + 短标零绕环），点击任意图纸可放大检视。</p>
+      </div>
+
+      <div id="sch-grid" class="sch-grid"></div>
+
+      <div class="pipe-grid">
+        <div class="pipe-card">
+          <h3 data-zh="真眼 · 感知与实机直连" data-en="Eye · Perception &amp; Live Bridge">真眼 · 感知与实机直连</h3>
+          <p data-zh="47 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini 47/47/47 零违例）+ `.eext v4.0.0` 伴生扩展，提供选件透视、实时高亮、4 视角 WebGPU 3D 截图与受控显式微修回滚。" data-en="47 stdio MCP tools (47/47/47 schema pass across OpenAI / Anthropic / Gemini) plus `.eext v4.0.0` companion extension for live introspection, highlighting, 4-angle WebGPU 3D capture, and reversible edits.">47 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini 47/47/47 零违例）+ <code>.eext v4.0.0</code> 伴生扩展，提供选件透视、实时高亮、4 视角 WebGPU 3D 截图与受控显式微修回滚。</p>
+        </div>
+        <div class="pipe-card">
+          <h3 data-zh="真尺 · 19 模式确定性几何" data-en="Ruler · 19-Mode Deterministic CAD">真尺 · 19 模式确定性几何</h3>
+          <p data-zh="原理图 `sch-compose` 0-Token 模块化排布（支持声明式 `links`）；PCB `pcb-ruler` 19 模式（`rounded45_pair` / `round_tune` / `check_channels` / `near_fanout` / `return_stitch` / `via_pockets` / `qfn_escape` / `diff_bundle` / `gloss` 等），严禁黑盒寻路。" data-en="Schematic `sch-compose` 0-token modular frames (`links`); 19-mode `pcb-ruler` (`rounded45_pair`, `round_tune`, `check_channels`, `near_fanout`, `return_stitch`, `via_pockets`, `qfn_escape`, `diff_bundle`, `gloss`), zero black-box routing.">原理图 <code>sch-compose</code> 0-Token 模块化排布（支持声明式 <code>links</code>）；PCB <code>pcb-ruler</code> 19 模式（<code>rounded45_pair</code> / <code>round_tune</code> / <code>check_channels</code> / <code>near_fanout</code> / <code>return_stitch</code> / <code>via_pockets</code> / <code>qfn_escape</code> / <code>diff_bundle</code> / <code>gloss</code> 等），严禁黑盒寻路。</p>
+        </div>
+        <div class="pipe-card">
+          <h3 data-zh="铁闸 · 四重硬门禁闭环" data-en="Gate · 4-Layer Hard Verification">铁闸 · 四重硬门禁闭环</h3>
+          <p data-zh="`G_SCH1..19` + 拓扑防呆 → `P1..P26 (--strict-3d)` + 独立 `STRING S4` + `solderability` + 原生清障对齐 → Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 `sch-drc` / `pcb-drc` 重铺铜核验（退出码 `0/1/2`）。" data-en="`G_SCH1..19` + topology guards → `P1..P26 (--strict-3d)` + standalone `STRING S4` + `solderability` + native DRC parity → Shapely RS-274X copper LVS &amp; return-corridor projection → EasyEDA Pro native `sch-drc` / `pcb-drc` with pour rebuild (exit `0/1/2`)."><code>G_SCH1..19</code> + 拓扑防呆 → <code>P1..P26 (--strict-3d)</code> + 独立 <code>STRING S4</code> + <code>solderability</code> + 原生清障对齐 → Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 <code>sch-drc</code> / <code>pcb-drc</code> 重铺铜核验（退出码 <code>0/1/2</code>）。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05: Wave 7.5 -> 7.8 Six Major Engineering Milestones (safe backtick code rendering!) -->
   <section id="evolution" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">02 / WAVE 7.5 → 7.8</div>
+        <div class="sec-num">05 / WAVE 7.5 → 7.8</div>
         <h2 class="sec-title" data-zh="六大关键版本跃升（零黑盒工程演进）" data-en="Six Major Engineering Milestones (Wave 7.5 → 7.8)">六大关键版本跃升（零黑盒工程演进）</h2>
-        <p class="sec-desc" data-zh="由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一次规则升级都绑定确定性单元测试与真机 DRC 实证。" data-en="Driven by 9 open-source golden boards and real 4L/6L/12L builds; every rule ships with deterministic tests and native DRC verification.">由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一次规则升级都绑定确定性单元测试与真机 DRC 实证。</p>
+        <p class="sec-desc" data-zh="由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一项规则均绑定确定性单元测试与真机 DRC 实证。" data-en="Driven by 9 open-source golden boards and real 4L/6L/12L builds; every rule ships with deterministic tests and native DRC proofs.">由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一项规则均绑定确定性单元测试与真机 DRC 实证。</p>
       </div>
       <div class="wave-grid">
         <article class="wave-card">
           <span class="wave-tag">Wave 7.5 · 8518b9c</span>
           <h3 data-zh="三层包络与边缘连接器防悬空" data-en="3-Layer Envelope &amp; Edge Connector Gates">三层包络与边缘连接器防悬空</h3>
           <ul>
-            <li data-zh="焊盘 + 白框 + 装配/本体三层包络，根治 <code>P21</code> / <code>D013</code> 实体撞车" data-en="Pad + silk + body 3-layer envelope rooting out <code>P21</code> / <code>D013</code> collisions">焊盘 + 白框 + 装配/本体三层包络，根治 <code>P21</code> / <code>D013</code> 实体撞车</li>
-            <li data-zh="圆角板框边缘连接器 <code>P22</code> / <code>D014</code> 防悬空门禁" data-en="Rounded-outline edge connector <code>P22</code> / <code>D014</code> overhang gate">圆角板框边缘连接器 <code>P22</code> / <code>D014</code> 防悬空门禁</li>
-            <li data-zh="2D 审查图红框标错、翻底面自动 <code>mirror=True</code>、<code>D004 fpVias</code>" data-en="2D audit error boxes, bottom silk auto <code>mirror=True</code>, <code>D004 fpVias</code>">2D 审查图红框标错、翻底面自动 <code>mirror=True</code>、<code>D004 fpVias</code></li>
-            <li data-zh="<code>P23–P25</code> 工艺健康画像与原生 <code>net_attrs</code> 分色" data-en="<code>P23–P25</code> DFM health profile &amp; native <code>net_attrs</code> coloring"><code>P23–P25</code> 工艺健康画像与原生 <code>net_attrs</code> 分色</li>
+            <li data-zh="焊盘 + 白框 + 装配/本体三层包络，根治 `P21` / `D013` 实体撞车" data-en="Pad + silk + body 3-layer envelope rooting out `P21` / `D013` collisions"></li>
+            <li data-zh="圆角板框边缘连接器 `P22` / `D014` 防悬空门禁" data-en="Rounded-outline edge connector `P22` / `D014` overhang gate"></li>
+            <li data-zh="2D 审查图红框标错、翻底面自动 `mirror=True`、`D004 fpVias`" data-en="2D audit error boxes, bottom silk auto `mirror=True`, `D004 fpVias`"></li>
+            <li data-zh="`P23–P25` 工艺健康画像与原生 `net_attrs` 分色" data-en="`P23–P25` DFM health profile &amp; native `net_attrs` coloring"></li>
           </ul>
         </article>
         <article class="wave-card">
           <span class="wave-tag">Wave 7.5.1 · a29ff7b</span>
           <h3 data-zh="真机 WebGPU 3D 与 9 标杆校准" data-en="Native 3D Capture &amp; 9-Board Calibration">真机 WebGPU 3D 与 9 标杆校准</h3>
           <ul>
-            <li data-zh="4 视角真机 WebGPU 3D 截图（<code>mil</code> 视距 + 自动裁边 <code>review_3d: VERIFIED</code>）" data-en="4-angle WebGPU 3D capture (<code>mil</code> camera + auto-crop <code>VERIFIED</code>)">4 视角真机 WebGPU 3D 截图（<code>mil</code> 视距 + 自动裁边 <code>review_3d: VERIFIED</code>）</li>
-            <li data-zh="OBB SAT / 空心连接器腔体豁免 / <code>L11</code> 闭合，校准 9 块开源标杆板" data-en="OBB SAT / hollow cavity exemption / <code>L11</code> closure on 9 golden boards">OBB SAT / 空心连接器腔体豁免 / <code>L11</code> 闭合，校准 9 块开源标杆板</li>
-            <li data-zh="工匠原语：<code>via_tented</code>、实心 <code>fills</code>、<code>silk_texts</code>、<code>hide_designators</code>" data-en="Artisan primitives: <code>via_tented</code>, solid <code>fills</code>, <code>silk_texts</code>, <code>hide_designators</code>">工匠原语：<code>via_tented</code>、实心 <code>fills</code>、<code>silk_texts</code>、<code>hide_designators</code></li>
-            <li data-zh="相对定位尺子 <code>place_relative</code> 与主标杆 <code>Candis-ESP32S31</code>" data-en="Relative placement ruler <code>place_relative</code> anchored on <code>Candis-ESP32S31</code>">相对定位尺子 <code>place_relative</code> 与主标杆 <code>Candis-ESP32S31</code></li>
+            <li data-zh="4 视角真机 WebGPU 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）" data-en="4-angle WebGPU 3D capture (`mil` camera + auto-crop `VERIFIED`)"></li>
+            <li data-zh="OBB SAT / 空心连接器腔体豁免 / `L11` 闭合，校准 9 块开源标杆板" data-en="OBB SAT / hollow cavity exemption / `L11` closure on 9 golden boards"></li>
+            <li data-zh="工匠原语：`via_tented`、实心 `fills`、`silk_texts`、`hide_designators`" data-en="Artisan primitives: `via_tented`, solid `fills`, `silk_texts`, `hide_designators`"></li>
+            <li data-zh="相对定位尺子 `place_relative` 与主标杆 `Candis-ESP32S31`" data-en="Relative placement ruler `place_relative` anchored on `Candis-ESP32S31`"></li>
           </ul>
         </article>
         <article class="wave-card">
           <span class="wave-tag">Wave 7.6 · 58d0394</span>
           <h3 data-zh="跨板尺子、护栏满铺铜与止损铁律" data-en="Cross-Board Rulers, Guarded Pour &amp; Stop-Loss">跨板尺子、护栏满铺铜与止损铁律</h3>
           <ul>
-            <li data-zh="<code>via_pockets</code> / <code>prune_redundant</code> / <code>qfn_escape</code> + P4 阻焊坝守卫" data-en="<code>via_pockets</code> / <code>prune_redundant</code> / <code>qfn_escape</code> + P4 mask-dam guard"><code>via_pockets</code> / <code>prune_redundant</code> / <code>qfn_escape</code> + P4 阻焊坝守卫</li>
-            <li data-zh="<code>outer_layer_gnd_pour: &quot;guarded&quot;</code> 护栏外层 GND 铺铜（18–20 mil 退让）" data-en="<code>outer_layer_gnd_pour: &quot;guarded&quot;</code> with 18–20 mil HS diff/XTAL guard"><code>outer_layer_gnd_pour: &quot;guarded&quot;</code> 护栏外层 GND 铺铜（18–20 mil 退让）</li>
-            <li data-zh="修复 vendored <code>eprj3</code> <code>L010</code> / <code>L008</code> / <code>D010</code> 校验缺陷" data-en="Fixed vendored <code>eprj3</code> <code>L010</code> / <code>L008</code> / <code>D010</code> checks">修复 vendored <code>eprj3</code> <code>L010</code> / <code>L008</code> / <code>D010</code> 校验缺陷</li>
-            <li data-zh="连续 3 轮新增连通 <code>&lt;1%</code> 即刻触发平台期止损铁律" data-en="3-consecutive-round <code>&lt;1%</code> net gain plateau stop-loss iron rule">连续 3 轮新增连通 <code>&lt;1%</code> 即刻触发平台期止损铁律</li>
+            <li data-zh="`via_pockets` / `prune_redundant` / `qfn_escape` + P4 阻焊坝守卫" data-en="`via_pockets` / `prune_redundant` / `qfn_escape` + P4 mask-dam guard"></li>
+            <li data-zh="`outer_layer_gnd_pour: &quot;guarded&quot;` 护栏外层 GND 铺铜（18–20 mil 退让）" data-en="`outer_layer_gnd_pour: &quot;guarded&quot;` with 18–20 mil HS diff/XTAL guard"></li>
+            <li data-zh="修复 vendored `eprj3` `L010` / `L008` / `D010` 校验缺陷" data-en="Fixed vendored `eprj3` `L010` / `L008` / `D010` checks"></li>
+            <li data-zh="连续 3 轮新增连通 `<1%` 即刻触发平台期止损铁律" data-en="3-consecutive-round `<1%` net gain plateau stop-loss rule"></li>
           </ul>
         </article>
         <article class="wave-card">
           <span class="wave-tag">Wave 7.6.1 · bb43ad1</span>
           <h3 data-zh="双面可焊性硬门禁与高件焊接阴影" data-en="Solderability Hard Gate &amp; Tall-Part Shadow">双面可焊性硬门禁与高件焊接阴影</h3>
           <ul>
-            <li data-zh="<code>solderability_pad_clearance</code> 双面逐焊盘 OBB 距离检查" data-en="<code>solderability_pad_clearance</code> dual-side per-pad OBB check"><code>solderability_pad_clearance</code> 双面逐焊盘 OBB 距离检查</li>
-            <li data-zh="跨面 <code>L12</code> 通孔 ↔ 背面贴片 <code>&lt;6.0 mil</code> 硬错（豁免 RF Y 型共盘）" data-en="Cross-side <code>L12</code> TH ↔ opposite SMD <code>&lt;6.0 mil</code> error (RF Y-switch exempt)">跨面 <code>L12</code> 通孔 ↔ 背面贴片 <code>&lt;6.0 mil</code> 硬错（豁免 RF Y 型共盘）</li>
-            <li data-zh="<code>tall_connector_solder_shadow</code> 高件/铁壳外侧 <code>&lt;8.0 mil</code> 告警" data-en="<code>tall_connector_solder_shadow</code> tall shell <code>&lt;8.0 mil</code> warning"><code>tall_connector_solder_shadow</code> 高件/铁壳外侧 <code>&lt;8.0 mil</code> 告警</li>
-            <li data-zh="9/9 开源标杆板对比 <code>58d0394</code> 全部 <code>delta = +0</code> 零回归" data-en="9/9 golden boards show <code>delta = +0</code> zero regression vs <code>58d0394</code>">9/9 开源标杆板对比 <code>58d0394</code> 全部 <code>delta = +0</code> 零回归</li>
+            <li data-zh="`solderability_pad_clearance` 双面逐焊盘 OBB 距离检查" data-en="`solderability_pad_clearance` dual-side per-pad OBB check"></li>
+            <li data-zh="跨面 `L12` 通孔 ↔ 背面贴片 `<6.0 mil` 硬错（豁免 RF Y 型共盘）" data-en="Cross-side `L12` TH ↔ opposite SMD `<6.0 mil` error (RF Y-switch exempt)"></li>
+            <li data-zh="`tall_connector_solder_shadow` 高件/铁壳外侧 `<8.0 mil` 告警" data-en="`tall_connector_solder_shadow` tall shell `<8.0 mil` warning"></li>
+            <li data-zh="9/9 开源标杆板对比 `58d0394` 全部 `delta = +0` 零回归" data-en="9/9 golden boards show `delta = +0` zero regression vs `58d0394`"></li>
           </ul>
         </article>
         <article class="wave-card">
           <span class="wave-tag">Wave 7.7 · 48623eb</span>
           <h3 data-zh="100% 器件 3D 标准化与独立 STRING 丝印" data-en="100% Passive 3D &amp; Standalone STRING S4">100% 器件 3D 标准化与独立 STRING 丝印</h3>
           <ul>
-            <li data-zh="<code>passive-3d.js</code> 固化 13 套官方阻容感 3D 模型，<code>--live</code> 优先水化" data-en="<code>passive-3d.js</code> binds 13 official R/C/L 3D models with live hydration"><code>passive-3d.js</code> 固化 13 套官方阻容感 3D 模型，<code>--live</code> 优先水化</li>
-            <li data-zh="新增 <code>P26 --strict-3d</code>、BOM 碎片化与匿名电源网硬查" data-en="New <code>P26 --strict-3d</code>, BOM fragmentation &amp; anonymous power nets">新增 <code>P26 --strict-3d</code>、BOM 碎片化与匿名电源网硬查</li>
-            <li data-zh="升级 <code>S4</code> 纳管独立功能 <code>STRING</code>，<code>P21</code> 补白框防粘连" data-en="Upgraded <code>S4</code> audits standalone <code>STRING</code>; <code>P21</code> white-box anti-sticking">升级 <code>S4</code> 纳管独立功能 <code>STRING</code>，<code>P21</code> 补白框防粘连</li>
-            <li data-zh="固化两阶段丝印（A→B→C）与 <code>Candis</code> 纯红铜 2 色标准" data-en="Two-stage silkscreen (A→B→C) &amp; <code>Candis</code> pure red-copper 2-color palette">固化两阶段丝印（A→B→C）与 <code>Candis</code> 纯红铜 2 色标准</li>
+            <li data-zh="`passive-3d.js` 固化 13 套官方阻容感 3D 模型，`--live` 优先水化" data-en="`passive-3d.js` binds 13 official R/C/L 3D models with live hydration"></li>
+            <li data-zh="新增 `P26 --strict-3d`、BOM 碎片化与匿名电源网硬查" data-en="New `P26 --strict-3d`, BOM fragmentation &amp; anonymous power nets"></li>
+            <li data-zh="升级 `S4` 纳管独立功能 `STRING`，`P21` 补白框防粘连" data-en="Upgraded `S4` audits standalone `STRING`; `P21` white-box anti-sticking"></li>
+            <li data-zh="固化两阶段丝印（A→B→C）与 `Candis` 纯红铜 2 色标准" data-en="Two-stage silkscreen (A→B→C) &amp; `Candis` pure red-copper 2-color palette"></li>
           </ul>
         </article>
         <article class="wave-card">
           <span class="wave-tag">Wave 7.8 · e1a01de</span>
           <h3 data-zh="同心圆弧差分、1:1 原生清障与回流走廊" data-en="Rounded-45° Diff, DRC Parity &amp; Return Corridor">同心圆弧差分、1:1 原生清障与回流走廊</h3>
           <ul>
-            <li data-zh="<code>hs_diff_geometry.py</code>：同心圆弧 45° 差分、真圆顶联合等长、锐角切线审计" data-en="<code>hs_diff_geometry.py</code>: concentric arcs, round-crest bus tune, acute-angle audit"><code>hs_diff_geometry.py</code>：同心圆弧 45° 差分、真圆顶联合等长、锐角切线审计</li>
-            <li data-zh="<code>fanout_channel_gate.py</code>：解析弧/椭圆距、1:1 <code>11.8 mil</code> 板边与 <code>PROHIBIT</code> 对齐" data-en="<code>fanout_channel_gate.py</code>: analytical clearance, 1:1 <code>11.8 mil</code> outline/PROHIBIT parity"><code>fanout_channel_gate.py</code>：解析弧/椭圆距、1:1 <code>11.8 mil</code> 板边与 <code>PROHIBIT</code> 对齐</li>
-            <li data-zh="<code>corridor_power_audit.py</code>：RS-274X 实铜回流走廊、IPC-2221 压降、开尔文防劫持" data-en="<code>corridor_power_audit.py</code>: RS-274X return corridor, IPC-2221 IR budget, Kelvin audit"><code>corridor_power_audit.py</code>：RS-274X 实铜回流走廊、IPC-2221 压降、开尔文防劫持</li>
-            <li data-zh="<code>sch_links_guard.py</code>：声明式 <code>links</code> 与 CC/VBUS/XTAL 拓扑防呆；尺子 14→19 模式" data-en="<code>sch_links_guard.py</code>: declarative <code>links</code> &amp; CC/VBUS/XTAL guards; ruler 14→19 modes"><code>sch_links_guard.py</code>：声明式 <code>links</code> 与 CC/VBUS/XTAL 拓扑防呆；尺子 14→19 模式</li>
+            <li data-zh="`hs_diff_geometry.py`：同心圆弧 45° 差分、真圆顶联合等长、锐角切线审计" data-en="`hs_diff_geometry.py`: concentric arcs, round-crest bus tune, acute-angle audit"></li>
+            <li data-zh="`fanout_channel_gate.py`：解析弧/椭圆距、1:1 `11.8 mil` 板边与 `PROHIBIT` 对齐" data-en="`fanout_channel_gate.py`: analytical clearance, 1:1 `11.8 mil` outline/PROHIBIT parity"></li>
+            <li data-zh="`corridor_power_audit.py`：RS-274X 实铜回流走廊、IPC-2221 压降、开尔文防劫持" data-en="`corridor_power_audit.py`: RS-274X return corridor, IPC-2221 IR budget, Kelvin audit"></li>
+            <li data-zh="`sch_links_guard.py`：声明式 `links` 与 CC/VBUS/XTAL 拓扑防呆；尺子 14→19 模式" data-en="`sch_links_guard.py`: declarative `links` &amp; CC/VBUS/XTAL guards; ruler 14→19 modes"></li>
           </ul>
         </article>
       </div>
     </div>
   </section>
 
-  <section id="palette" class="section">
-    <div class="container">
-      <div class="sec-head">
-        <div class="sec-num">03 / PALETTE, POUR &amp; 3D STANDARDIZATION</div>
-        <h2 class="sec-title" data-zh="Candis 纯净红铜 2 色标准、护栏铺铜与 100% 3D 标准化" data-en="Candis Pure Red-Copper 2-Color Palette, Guarded Pour &amp; 100% 3D">Candis 纯净红铜 2 色标准、护栏铺铜与 100% 3D 标准化</h2>
-        <p class="sec-desc" data-zh="摒弃黄/青/橙大块色斑：GND 与功率 FILL 铜皮均保持原生红/蓝铜质感（specialColor = null），全板仅突出高速差分与 50Ω RF 两类关键走线，并强制 100% 阻容感绑定官方 3D 实体。" data-en="No rainbow patches: GND and power FILL blocks keep native red/blue copper (specialColor = null); only HS diff pairs and 50Ω RF traces are highlighted, paired with 100% official passive 3D solids.">摒弃黄/青/橙大块色斑：GND 与功率 FILL 铜皮均保持原生红/蓝铜质感（specialColor = null），全板仅突出高速差分与 50Ω RF 两类关键走线，并强制 100% 阻容感绑定官方 3D 实体。</p>
-      </div>
-      <div class="split-2">
-        <div class="panel">
-          <h3 style="margin:0 0 6px;color:var(--ink);font-size:16px;" data-zh="Wave 7.7 纯净红铜 2 色高亮标准" data-en="Wave 7.7 Pure Red-Copper 2-Color Standard">Wave 7.7 纯净红铜 2 色高亮标准</h3>
-          <p style="margin:0;font-size:13px;color:var(--ink-muted);" data-zh="GND 与功率 FILL 均保持 specialColor = null，让红铜底板与关键高速/射频线层次分明。" data-en="GND and power FILL keep specialColor = null so outer copper remains legible against HS/RF traces.">GND 与功率 FILL 均保持 <code>specialColor = null</code>，让红铜底板与关键高速/射频线层次分明。</p>
-          <div class="swatch-list">
-            <div class="swatch-row">
-              <span class="swatch-chip" style="background:#CC1F1A;"></span>
-              <span class="swatch-hex">null</span>
-              <span class="swatch-role" data-zh="GND 与功率 FILL 铜皮（保持原生红/蓝铜皮）" data-en="GND &amp; power FILL blocks (native red/blue copper)">GND 与功率 FILL 铜皮（保持原生红/蓝铜皮）</span>
-            </div>
-            <div class="swatch-row">
-              <span class="swatch-chip" style="background:#00FF00;"></span>
-              <span class="swatch-hex">#00FF00</span>
-              <span class="swatch-role" data-zh="高速差分对（USB / MIPI / ETH 等）" data-en="High-speed differential pairs (USB / MIPI / ETH)">高速差分对（USB / MIPI / ETH 等）</span>
-            </div>
-            <div class="swatch-row">
-              <span class="swatch-chip" style="background:#FFFF00;"></span>
-              <span class="swatch-hex">#FFFF00</span>
-              <span class="swatch-role" data-zh="50Ω RF 天线馈线与 π 匹配走线" data-en="50Ω RF feeds &amp; π-matching traces">50Ω RF 天线馈线与 π 匹配走线</span>
-            </div>
-          </div>
-          <figure class="figure-box" style="margin:14px 0 0;" id="ba3d-figure" role="button" tabindex="0" aria-label="Zoom 3D before/after comparison">
-            <img src="assets/showcase_v78/titanedge_before_after_3d.jpg" alt="TitanEdge Wave 7.7 3D standardization before vs after">
-            <figcaption class="figure-cap" data-zh="TitanEdge-S31-4G-NFC v1 — 抛光前后对比（32.9% 缺 163 模型 → 243/243 100% 真实 3D、S4=0、3× 光学 Mark、0-DRC）。点击放大。" data-en="TitanEdge-S31-4G-NFC v1 — Before vs After Wave 7.7 polish (32.9% missing 163 solids → 243/243 100% 3D, S4=0, 3× fiducials, 0-DRC). Click to zoom.">TitanEdge-S31-4G-NFC v1 — 抛光前后对比（32.9% 缺 163 模型 → 243/243 100% 真实 3D、S4=0、3× 光学 Mark、0-DRC）。点击放大。</figcaption>
-          </figure>
-        </div>
-        <figure class="figure-box" style="margin:0;" id="pour-figure" role="button" tabindex="0" aria-label="Zoom guarded pour diagram">
-          <img src="assets/showcase_v761/esp32p4_guarded_pour.jpg" alt="ESP32-P4+C6 L1 guarded outer GND pour">
-          <figcaption class="figure-cap" data-zh="ESP32-P4+C6 Media 6L V2 — Wave 7.6 L1 护栏外层 GND 满铺铜（18 mil 高速差分护栏、20 mil 晶振护栏、C6 全 6 层 RF 净空与 RJ45 隔离，0 死铜 / 0 碎铜 / 0 孤岛）。点击放大。" data-en="ESP32-P4+C6 Media 6L V2 — Wave 7.6 L1 guarded outer GND pour (18 mil HS diff guard, 20 mil crystal guard, C6 6L RF keepout, RJ45 isolation; 0 dead / 0 slivers / 0 unstitched). Click to zoom.">ESP32-P4+C6 Media 6L V2 — Wave 7.6 L1 护栏外层 GND 满铺铜（18 mil 高速差分护栏、20 mil 晶振护栏、C6 全 6 层 RF 净空与 RJ45 隔离，0 死铜 / 0 碎铜 / 0 孤岛）。点击放大。</figcaption>
-        </figure>
-      </div>
-    </div>
-  </section>
-
-  <section id="workflow" class="section">
-    <div class="container">
-      <div class="sec-head">
-        <div class="sec-num">04 / ARCHITECTURE</div>
-        <h2 class="sec-title" data-zh="去黑盒「真眼 · 真尺 · 铁闸」三层架构" data-en="Zero-Black-Box Architecture: Eye · Ruler · Gate">去黑盒「真眼 · 真尺 · 铁闸」三层架构</h2>
-        <p class="sec-desc" data-zh="零运行时第三方依赖（pyproject.toml dependencies = []），纯 Python 3.11+ 直接解析写回 .eprj3 / .epro2；桌面客户端仅用于真引脚内省、重铺铜、3D 渲染、原生 DRC 与生产包导出。" data-en="Zero runtime dependencies (dependencies = []); pure Python 3.11+ parses and writes .eprj3 / .epro2 directly. EasyEDA Pro CLI is used strictly for SYS_LIB pin inspection, pour rebuild, 3D capture, native DRC, and fab export.">零运行时第三方依赖（<code>pyproject.toml dependencies = []</code>），纯 Python 3.11+ 直接解析写回 <code>.eprj3</code> / <code>.epro2</code>；桌面客户端仅用于真引脚内省、重铺铜、3D 渲染、原生 DRC 与生产包导出。</p>
-      </div>
-      <div class="pipe-grid">
-        <div class="pipe-card">
-          <h3 data-zh="真眼 · 感知与实机直连" data-en="Eye · Perception &amp; Live Bridge">真眼 · 感知与实机直连</h3>
-          <p data-zh="47 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema 47/47/47 零违例）+ .eext v4.0.0 伴生扩展，提供选件透视、实时高亮、4 视角 WebGPU 3D 截图与受控显式微修回滚。" data-en="47 stdio MCP tools (47/47/47 schema pass across OpenAI / Anthropic / Gemini) plus the .eext v4.0.0 companion extension for introspection, highlighting, 4-angle WebGPU 3D capture, and reversible edits.">47 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema 47/47/47 零违例）+ <code>.eext v4.0.0</code> 伴生扩展，提供选件透视、实时高亮、4 视角 WebGPU 3D 截图与受控显式微修回滚。</p>
-        </div>
-        <div class="pipe-card">
-          <h3 data-zh="真尺 · 确定性 CAD 制图尺子" data-en="Ruler · Deterministic CAD Geometry">真尺 · 确定性 CAD 制图尺子</h3>
-          <p data-zh="原理图侧 sch-compose 0-Token 紧凑模块化排布（支持声明式 links）；PCB 侧 pcb-ruler 19 模式（含 Wave 7.8 rounded45_pair / round_tune / check_channels / near_fanout / return_stitch + place_array / place_relative / via_pockets / qfn_escape / diff_bundle / prune_redundant / gloss），严禁黑盒寻路。" data-en="Schematic sch-compose for 0-token modular frames (with declarative links); 19-mode pcb-ruler (Wave 7.8 rounded45_pair, round_tune, check_channels, near_fanout, return_stitch plus place_array, place_relative, via_pockets, qfn_escape, diff_bundle, prune_redundant, gloss) with zero black-box routing.">原理图侧 <code>sch-compose</code> 0-Token 紧凑模块化排布（支持声明式 <code>links</code>）；PCB 侧 <code>pcb-ruler</code> 19 模式（含 Wave 7.8 <code>rounded45_pair</code> / <code>round_tune</code> / <code>check_channels</code> / <code>near_fanout</code> / <code>return_stitch</code> + <code>place_array</code> / <code>place_relative</code> / <code>via_pockets</code> / <code>qfn_escape</code> / <code>diff_bundle</code> / <code>prune_redundant</code> / <code>gloss</code>），严禁黑盒寻路。</p>
-        </div>
-        <div class="pipe-card">
-          <h3 data-zh="铁闸 · 四重硬门禁闭环" data-en="Gate · 4-Layer Hard Verification">铁闸 · 四重硬门禁闭环</h3>
-          <p data-zh="G_SCH1..19 + 拓扑防呆 → P1..P26（--strict-3d）+ 独立 STRING S4 + solderability + 原生清障对齐 → 可选 Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 sch-drc / pcb-drc 重铺铜核验（三态退出码 0/1/2）。" data-en="G_SCH1..19 + topology guards → P1..P26 (--strict-3d) + standalone STRING S4 + solderability + native DRC parity → optional Shapely RS-274X copper LVS &amp; return-corridor projection → native EasyEDA Pro sch-drc / pcb-drc with live pour rebuild (exit 0/1/2)."><code>G_SCH1..19</code> + 拓扑防呆 → <code>P1..P26 (--strict-3d)</code> + 独立 <code>STRING S4</code> + <code>solderability</code> + 原生清障对齐 → 可选 Shapely RS-274X 实铜 LVS 与回流走廊投影 → 嘉立创专业版原生 <code>sch-drc</code> / <code>pcb-drc</code> 重铺铜核验（三态退出码 <code>0/1/2</code>）。</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
+  <!-- 06: Honest Boundaries & Wave 7.8 Verification Gates -->
   <section id="boundaries" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">05 / HONEST BOUNDARIES</div>
-        <h2 class="sec-title" data-zh="实证总表与极限压测诚实边界" data-en="Verified Board Matrix &amp; Honest Stress-Test Boundaries">实证总表与极限压测诚实边界</h2>
+        <div class="sec-num">06 / HONEST BOUNDARIES &amp; VERIFICATION</div>
+        <h2 class="sec-title" data-zh="实证总表、极限压测边界与 Wave 7.8 门禁" data-en="Verified Board Matrix, Boundaries &amp; Wave 7.8 Gates">实证总表、极限压测边界与 Wave 7.8 门禁</h2>
         <p class="sec-desc" data-zh="如实区分已完成原生双零闭环板卡、微瑕提示与进行中的极限压测，不夸大完结度，不虚构任何未实跑指标。" data-en="Clearly distinguishes closed dual-zero boards, minor advisory notes, and ongoing stress-test work without overclaiming completion.">如实区分已完成原生双零闭环板卡、微瑕提示与进行中的极限压测，不夸大完结度，不虚构任何未实跑指标。</p>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" style="margin-bottom:20px;">
         <table>
           <thead>
             <tr>
@@ -584,66 +942,57 @@ tbody tr:last-child td { border-bottom: none; }
             <tr>
               <td><strong>TitanEdge-S31-4G-NFC 6L</strong></td>
               <td class="mono num">6L · 86×58mm · 254 件</td>
-              <td><span class="badge badge-pass">双零 + 100% 3D</span></td>
-              <td data-zh="189/189 (100%)、243/243 真实 3D、伴生插件 94 A、原生 pcb_drc 0（126 项）、S4=0、3× Mark、solder=0E/0W、6L LVS PASS（1,093 孔）" data-en="189/189 (100%), 243/243 real 3D, companion plugin 94 A, native pcb_drc 0 (126 rules), S4=0, 3× fiducials, solder=0E/0W, 6L LVS PASS (1,093 drills)">189/189 (100%)、243/243 真实 3D、伴生插件 94 A、原生 pcb_drc 0（126 项）、S4=0、3× Mark、solder=0E/0W、6L LVS PASS（1,093 孔）</td>
-              <td data-zh="沿用 v1 $1N79/$1N80（Buck SW warn）；底面 L4 mirror:false 正读；未打样上电" data-en="Inherits v1 $1N79/$1N80 (Buck SW warn); bottom L4 mirror:false; bring-up pending">沿用 v1 $1N79/$1N80（Buck SW warn）；底面 L4 mirror:false 正读；未打样上电</td>
+              <td><span class="badge badge-pass" data-zh="双零 + 100% 3D" data-en="0-DRC + 100% 3D">双零 + 100% 3D</span></td>
+              <td data-zh="189/189 (100%)、243/243 真实 3D、插件 94 A、原生 pcb_drc 0（126 项）、S4=0、3× Mark、solder=0E/0W、6L LVS PASS（1,093 孔）" data-en="189/189 (100%), 243/243 real 3D, plugin 94 A, native pcb_drc 0 (126 rules), S4=0, 3× fiducials, solder=0E/0W, 6L LVS PASS (1,093 drills)"></td>
+              <td data-zh="沿用 v1 `$1N79`/`$1N80`（Buck SW warn）；底面 L4 `mirror:false` 正读；未打样上电" data-en="Inherits v1 `$1N79`/`$1N80` (Buck SW warn); bottom L4 `mirror:false`; bring-up pending"></td>
             </tr>
             <tr>
               <td><strong>CoreH7-SDRAM-RF 6L</strong></td>
               <td class="mono num">6L · 72×50mm · 116 件</td>
-              <td><span class="badge badge-pass">双零 + LVS</span></td>
-              <td data-zh="原生 sch_drc 0/0、pcb_drc 0、5/5 铜皮、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（116/116）、3 段双屏录屏" data-en="Native sch_drc 0/0, pcb_drc 0, 5/5 pours, solderability=0E/0W, shadow=0, 6L copper LVS PASS (116/116), 3 live recordings">原生 sch_drc 0/0、pcb_drc 0、5/5 铜皮、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（116/116）、3 段双屏录屏</td>
-              <td data-zh="P18 留 1 条分立 RX 警告（USB 86.4% PASS）；P20 余 6 处 EPAD off_45；待回板与 VNA 实测" data-en="1 discrete RX P18 warn (USB 86.4% PASS); 6 EPAD off_45; VNA &amp; bring-up pending">P18 留 1 条分立 RX 警告（USB 86.4% PASS）；P20 余 6 处 EPAD off_45；待回板与 VNA 实测</td>
+              <td><span class="badge badge-pass" data-zh="双零 + LVS" data-en="0-DRC + LVS">双零 + LVS</span></td>
+              <td data-zh="原生 sch_drc 0/0、pcb_drc 0、5/5 铜皮、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（116/116）、3 段双屏录屏" data-en="Native sch_drc 0/0, pcb_drc 0, 5/5 pours, solderability=0E/0W, shadow=0, 6L copper LVS PASS (116/116), 3 live recordings"></td>
+              <td data-zh="P18 留 1 条分立 RX 警告（USB 86.4% PASS）；P20 余 6 处 EPAD off_45；待回板与 VNA 实测" data-en="1 discrete RX P18 warn (USB 86.4% PASS); 6 EPAD off_45; VNA &amp; bring-up pending"></td>
             </tr>
             <tr>
               <td><strong>ESP32-P4+C6 Media 6L v3</strong></td>
               <td class="mono num">6L · 76×52mm · 225 件</td>
-              <td><span class="badge badge-pass">双零 + LVS</span></td>
-              <td data-zh="171/171 (100%) 全通、11/11 差分 P18=0E/0W、7/7 护栏满铺铜 0 死铜、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（full）" data-en="171/171 routed, 11/11 diff P18=0E/0W, 7/7 guarded pours 0 dead, solderability=0E/0W, shadow=0, 6L LVS PASS (full)">171/171 (100%) 全通、11/11 差分 P18=0E/0W、7/7 护栏满铺铜 0 死铜、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（full）</td>
-              <td data-zh="完整生产包（Gerber 770.9 KB）已导出，待打样回板验证" data-en="Full fab bundle (Gerber 770.9 KB) exported; physical bring-up pending">完整生产包（Gerber 770.9 KB）已导出，待打样回板验证</td>
+              <td><span class="badge badge-pass" data-zh="双零 + LVS" data-en="0-DRC + LVS">双零 + LVS</span></td>
+              <td data-zh="171/171 (100%) 全通、11/11 差分 P18=0E/0W、7/7 护栏满铺铜 0 死铜、solderability=0E/0W、shadow=0、6L 实铜 LVS PASS（full）" data-en="171/171 routed, 11/11 diff P18=0E/0W, 7/7 guarded pours 0 dead, solderability=0E/0W, shadow=0, 6L LVS PASS (full)"></td>
+              <td data-zh="完整生产包（Gerber 770.9 KB）已导出，待打样回板验证" data-en="Full fab bundle (Gerber 770.9 KB) exported; physical bring-up pending"></td>
             </tr>
             <tr>
               <td><strong>PocketEdge-S3-Mini v2 candis</strong></td>
               <td class="mono num">6L · 40×30mm · 88 件</td>
-              <td><span class="badge badge-pass">双零 + LVS</span></td>
-              <td data-zh="57×0201、±135° RF Y 型切换、原生 sch_drc 0/0/0 + pcb_drc 0 + 5/5 铜皮、P21=0E/2W、solderability=0E/0W、shadow=0、LVS 0 错" data-en="57×0201, ±135° RF Y-switch, native sch_drc 0/0/0 + pcb_drc 0 + 5/5 pours, P21=0E/2W, solderability=0E/0W, shadow=0, LVS 0 err">57×0201、±135° RF Y 型切换、原生 sch_drc 0/0/0 + pcb_drc 0 + 5/5 铜皮、P21=0E/2W、solderability=0E/0W、shadow=0、LVS 0 错</td>
-              <td data-zh="离线 eprj3 提示 38 个未标 NC 引脚与 FILL_VBUS_PROT_IN_L1 说明" data-en="Offline eprj3 flags 38 unmarked NC pins and FILL_VBUS_PROT_IN_L1 note">离线 eprj3 提示 38 个未标 NC 引脚与 FILL_VBUS_PROT_IN_L1 说明</td>
+              <td><span class="badge badge-pass" data-zh="双零 + LVS" data-en="0-DRC + LVS">双零 + LVS</span></td>
+              <td data-zh="57×0201、±135° RF Y 型切换、原生 sch_drc 0/0/0 + pcb_drc 0 + 5/5 铜皮、P21=0E/2W、solderability=0E/0W、shadow=0、LVS 0 错" data-en="57×0201, ±135° RF Y-switch, native sch_drc 0/0/0 + pcb_drc 0 + 5/5 pours, P21=0E/2W, solderability=0E/0W, shadow=0, LVS 0 err"></td>
+              <td data-zh="离线 eprj3 提示 38 个未标 NC 引脚与 `FILL_VBUS_PROT_IN_L1` 说明" data-en="Offline eprj3 flags 38 unmarked NC pins and `FILL_VBUS_PROT_IN_L1` note"></td>
             </tr>
             <tr>
               <td><strong>MiniPSU-PD65 4L</strong></td>
               <td class="mono num">4L · 68×46mm · 99 件</td>
-              <td><span class="badge badge-pass">4L LVS + 3D</span></td>
-              <td data-zh="11 块实心 FILL 功率铜块、P21=0E/0W、solderability=0E/0W、shadow=0、pcb-audit 0E/5W、4L 实铜 LVS PASS、3D VERIFIED" data-en="11 solid FILL power blocks, P21=0E/0W, solderability=0E/0W, shadow=0, pcb-audit 0E/5W, 4L LVS PASS, 3D VERIFIED">11 块实心 FILL 功率铜块、P21=0E/0W、solderability=0E/0W、shadow=0、pcb-audit 0E/5W、4L 实铜 LVS PASS、3D VERIFIED</td>
-              <td data-zh="真机 DRC 提示 4 条重复 M3 cutout Hole（GKO/3D 核实四角各 1 孔）；sch/s5 余 19 脚未标 NC" data-en="Native DRC logs 4 duplicate M3 cutout Hole hints (4 physical holes in GKO/3D); sch/s5 has 19 unmarked NC pins">真机 DRC 提示 4 条重复 M3 cutout Hole（GKO/3D 核实四角各 1 孔）；sch/s5 余 19 脚未标 NC</td>
+              <td><span class="badge badge-pass" data-zh="4L LVS + 3D" data-en="4L LVS + 3D">4L LVS + 3D</span></td>
+              <td data-zh="11 块实心 FILL 功率铜块、P21=0E/0W、solderability=0E/0W、shadow=0、pcb-audit 0E/5W、4L 实铜 LVS PASS、3D VERIFIED" data-en="11 solid FILL power blocks, P21=0E/0W, solderability=0E/0W, shadow=0, pcb-audit 0E/5W, 4L LVS PASS, 3D VERIFIED"></td>
+              <td data-zh="真机 DRC 提示 4 条重复 M3 cutout Hole（GKO/3D 核实四角各 1 孔）；sch/s5 余 19 脚未标 NC" data-en="Native DRC logs 4 duplicate M3 cutout Hole hints (4 physical holes in GKO/3D); sch/s5 has 19 unmarked NC pins"></td>
             </tr>
             <tr>
               <td><strong>EdgeGate-S3-4L</strong></td>
               <td class="mono num">4L · 96 件</td>
-              <td><span class="badge badge-hist">基线已完成</span></td>
-              <td data-zh="原生 sch_drc 0/0/0 + pcb_drc 0 + 12/12 铜皮、3 组差分 skew=0.00 mil、98.4 MASTER" data-en="Native sch_drc 0/0/0 + pcb_drc 0 + 12/12 pours, 3 diff pairs skew=0.00 mil, 98.4 MASTER">原生 sch_drc 0/0/0 + pcb_drc 0 + 12/12 铜皮、3 组差分 skew=0.00 mil、98.4 MASTER</td>
-              <td data-zh="早期 Wave 7.x 基线板，端到端闭环可打板" data-en="Earlier Wave 7.x baseline board, end-to-end closed">早期 Wave 7.x 基线板，端到端闭环可打板</td>
+              <td><span class="badge badge-hist" data-zh="基线已完成" data-en="Baseline Closed">基线已完成</span></td>
+              <td data-zh="原生 sch_drc 0/0/0 + pcb_drc 0 + 12/12 铜皮、3 组差分 skew=0.00 mil、98.4 MASTER" data-en="Native sch_drc 0/0/0 + pcb_drc 0 + 12/12 pours, 3 diff pairs skew=0.00 mil, 98.4 MASTER"></td>
+              <td data-zh="早期 Wave 7.x 基线板，端到端闭环可打板" data-en="Earlier Wave 7.x baseline board, end-to-end closed"></td>
             </tr>
             <tr>
               <td><strong data-zh="泰山派 4M RK3588 12L" data-en="TaishanPi 4M RK3588 12L">泰山派 4M RK3588 12L</strong></td>
               <td class="mono num">12L · 47 页 · 1,497 件</td>
-              <td><span class="badge badge-wip" data-zh="进行中 · 未完结" data-en="Ongoing · Incomplete">进行中 · 未完结</span></td>
-              <td data-zh="s13_modular_verified 满板原理图 0 错 0 悬空（6,032 脚）；阶段 3A 683/1,010 网 / 14/14 铜皮 / Clearance=0 / 67/67 差分 P18 全绿；阶段 3B 688/1,010 网（-372 孔、16/16 铜皮、ARTWORK_SHORT=0）" data-en="s13_modular_verified 47-sheet schematic 0 err 0 dangling (6,032 pins); Stage 3A 683/1,010 nets, 14/14 pours, Clearance=0, 67/67 diff green; Stage 3B 688/1,010 (-372 vias, 16/16 pours, ARTWORK_SHORT=0)">s13_modular_verified 满板原理图 0 错 0 悬空（6,032 脚）；阶段 3A 683/1,010 网 / 14/14 铜皮 / Clearance=0 / 67/67 差分 P18 全绿；阶段 3B 688/1,010 网（-372 孔、16/16 铜皮、ARTWORK_SHORT=0）</td>
-              <td data-zh="明确未宣称整板完结投板：纯 14/8 mil 通孔下余 327 网（3A）/ 322 网（3B）分阶段推进中" data-en="NOT claimed fab-ready: 327 nets (3A) / 322 nets (3B) remaining under pure 14/8 mil through-via stackup">明确未宣称整板完结投板：纯 14/8 mil 通孔下余 327 网（3A）/ 322 网（3B）分阶段推进中</td>
+              <td><span class="badge badge-wip" data-zh="进行中 · 未完结" data-en="Ongoing · WIP">进行中 · 未完结</span></td>
+              <td data-zh="s13_modular_verified 满板原理图 0 错 0 悬空（6,032 脚）；阶段 3A 683/1,010 网 / 14/14 铜皮 / Clearance=0 / 67/67 差分绿；阶段 3B 688/1,010 网（-372 孔、16/16 铜皮、ARTWORK_SHORT=0）" data-en="s13_modular_verified 47-sheet schematic 0 err 0 dangling (6,032 pins); Stage 3A 683/1,010 nets, 14/14 pours, Clearance=0, 67/67 diff green; Stage 3B 688/1,010 (-372 vias, 16/16 pours, ARTWORK_SHORT=0)"></td>
+              <td data-zh="明确未宣称整板完结投板：纯 14/8 mil 通孔下余 327 网（3A）/ 322 网（3B）分阶段推进中" data-en="NOT claimed fab-ready: 327 nets (3A) / 322 nets (3B) remaining under pure 14/8 mil through-via stackup"></td>
             </tr>
           </tbody>
         </table>
       </div>
-    </div>
-  </section>
 
-  <section id="benchmark" class="section">
-    <div class="container">
-      <div class="sec-head">
-        <div class="sec-num">06 / VERIFICATION &amp; DELIVERABLES</div>
-        <h2 class="sec-title" data-zh="Wave 7.8 实测门禁与离线可查产物" data-en="Wave 7.8 Verification Gates &amp; Offline Deliverables">Wave 7.8 实测门禁与离线可查产物</h2>
-        <p class="sec-desc" data-zh="以下测试结果与 Schema 校验均为 Wave 7.8（e1a01de）本机与 GitHub Actions 双平台 CI 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。" data-en="Test and schema results below are freshly measured on Wave 7.8 (e1a01de) locally and in dual-OS GitHub Actions CI; historical v1.9.0 5-vendor live API logs remain clearly separated.">以下测试结果与 Schema 校验均为 Wave 7.8（<code>e1a01de</code>）本机与 GitHub Actions 双平台 CI 实跑记录；历史 v1.9.0 五厂商真实 API 日志单独标记，绝不混用版本。</p>
-      </div>
-      <div class="table-wrap">
+      <div id="benchmark" class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -661,7 +1010,7 @@ tbody tr:last-child td { border-bottom: none; }
             <tr>
               <td data-zh="全量单元测试（CI 双平台）" data-en="Full Pytest Suite (Dual-OS CI)">全量单元测试（CI 双平台）</td>
               <td class="mono">pytest -q (Ubuntu &amp; Windows CI)</td>
-              <td><span class="badge badge-pass num" id="pytest-badge">735 passed · 7 skipped · 0 failed</span></td>
+              <td><span class="badge badge-pass num">735 passed · 7 skipped · 0 failed</span></td>
             </tr>
             <tr>
               <td data-zh="无自动求解器 MCP 契约" data-en="Deterministic MCP Contract">无自动求解器 MCP 契约</td>
@@ -686,24 +1035,28 @@ tbody tr:last-child td { border-bottom: none; }
             <tr>
               <td data-zh="历史五厂商真实 API 基线" data-en="Historical 5-Vendor Live API">历史五厂商真实 API 基线</td>
               <td class="mono">evals/RESULTS.md (v1.9.0 · 53 Tools)</td>
-              <td><span class="badge badge-hist">4 家 6/6 · 1 家 5/6（历史留档）</span></td>
+              <td><span class="badge badge-hist" data-zh="4 家 6/6 · 1 家 5/6（历史留档）" data-en="4/5 vendors 6/6 · 1/5 5/6 (historical)">4 家 6/6 · 1 家 5/6（历史留档）</span></td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="deliver-grid">
+        <a class="deliver-card" href="assets/ibom_titanedge.html" target="_blank" rel="noopener">
+          <div class="mono">assets/ibom_titanedge.html</div>
+          <p data-zh="最新旗舰 TitanEdge-S31-4G-NFC（254 件 · 202 网）零 CDN 交互式焊接装配表" data-en="Flagship TitanEdge-S31-4G-NFC (254 parts · 202 nets) offline interactive BOM">最新旗舰 TitanEdge-S31-4G-NFC（254 件 · 202 网）零 CDN 交互式焊接装配表</p>
+        </a>
         <a class="deliver-card" href="assets/ibom.html" target="_blank" rel="noopener">
           <div class="mono">assets/ibom.html</div>
-          <p data-zh="零外部 CDN 离线交互式装配与焊盘检查表（早期 IndCtrl-F407-4G 示例产物保留）" data-en="Offline interactive BOM workbench (retained IndCtrl-F407-4G sample artifact)">零外部 CDN 离线交互式装配与焊盘检查表（早期 IndCtrl-F407-4G 示例产物保留）</p>
+          <p data-zh="早期 IndCtrl-F407-4G 零 CDN 交互式装配表示例留档" data-en="Retained IndCtrl-F407-4G offline interactive BOM sample">早期 IndCtrl-F407-4G 零 CDN 交互式装配表示例留档</p>
         </a>
         <a class="deliver-card" href="assets/board_pins.h" target="_blank" rel="noopener">
           <div class="mono">assets/board_pins.h</div>
-          <p data-zh="带 SHA-256 契约校验的 C11 固件硬件引脚映射头文件（示例产物保留）" data-en="SHA-256 bound C11 firmware pin header (retained sample artifact)">带 SHA-256 契约校验的 C11 固件硬件引脚映射头文件（示例产物保留）</p>
+          <p data-zh="带 SHA-256 契约校验的 C11 固件硬件引脚映射头文件" data-en="SHA-256 bound C11 firmware pin header">带 SHA-256 契约校验的 C11 固件硬件引脚映射头文件</p>
         </a>
         <a class="deliver-card" href="showcase_manifest.json" target="_blank" rel="noopener">
           <div class="mono">showcase_manifest.json</div>
-          <p data-zh="Wave 7.8 五板指标、24 图字节数与门禁元数据 JSON 清单" data-en="Wave 7.8 JSON manifest with 5-board metrics, 24-asset sizes, and gate metadata">Wave 7.8 五板指标、24 图字节数与门禁元数据 JSON 清单</p>
+          <p data-zh="Wave 7.8 五板指标、35 张展图与 5 套走线 JSON 元数据清单" data-en="Wave 7.8 manifest: 5 boards, 35 images, and 5 trace JSON datasets">Wave 7.8 五板指标、35 张展图与 5 套走线 JSON 元数据清单</p>
         </a>
       </div>
     </div>
@@ -716,25 +1069,52 @@ tbody tr:last-child td { border-bottom: none; }
     <span>
       <a href="https://github.com/linxi27667/agent-eda-flow" target="_blank" rel="noopener">github.com/linxi27667/agent-eda-flow</a>
       ·
+      <a href="https://github.com/linxi27667/agent-eda-flow/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener">ACCEPTANCE.md</a>
+      ·
       <a href="https://github.com/linxi27667/agent-eda-flow/blob/main/evals/RESULTS.md" target="_blank" rel="noopener">evals/RESULTS.md</a>
     </span>
   </div>
 </footer>
 
-<div id="lightbox" class="modal" role="dialog" aria-modal="true" aria-label="Full screen image viewer">
-  <div class="modal-inner">
-    <img id="lightbox-img" src="" alt="">
-    <div class="modal-bar">
-      <span id="lightbox-cap"></span>
-      <button id="lightbox-close" class="modal-close" type="button">ESC / Close</button>
+<!-- Optical Zoom & Pan Lightbox -->
+<div id="lightbox" class="modal" role="dialog" aria-modal="true" aria-label="Optical zoom viewer">
+  <div class="modal-top">
+    <span id="lightbox-cap" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+    <div class="modal-tools">
+      <button id="lb-zoom-out" class="btn btn-dark" type="button">−</button>
+      <span id="lb-zoom-val" class="mono num" style="min-width:46px;text-align:center;font-size:12px;">100%</span>
+      <button id="lb-zoom-in" class="btn btn-dark" type="button">+</button>
+      <button id="lb-reset" class="btn btn-dark" type="button">1×</button>
+      <button id="lightbox-close" class="btn btn-dark" type="button">ESC</button>
     </div>
+  </div>
+  <div id="lb-stage" class="modal-stage">
+    <button id="lb-prev" class="modal-nav prev" type="button" aria-label="Previous image">‹</button>
+    <img id="lightbox-img" src="" alt="">
+    <button id="lb-next" class="modal-nav next" type="button" aria-label="Next image">›</button>
   </div>
 </div>
 
+<script src="pcb-viewer.js"></script>
 <script>
+const HERO_VIEWS = [
+  { id: "iso", zh: "3D 斜视", en: "3D Iso", src: "assets/showcase_v78/titanedge_3d_iso.jpg" },
+  { id: "macro", zh: "4× 微距", en: "4× Macro", src: "assets/showcase_v78/titanedge_macro_top.jpg" },
+  { id: "drc", zh: "原生 0-DRC", en: "0-DRC", src: "assets/showcase_v78/titanedge_native_0drc.jpg" },
+  { id: "plugin", zh: "插件 94 A", en: "Plugin 94 A", src: "assets/showcase_v78/titanedge_plugin_94a.jpg" }
+];
+
+const SCHEMATICS = [
+  { src: "assets/showcase_v78/pocketedge_sch_01.jpg", zh: "01 · USB-C 入口与电源监测", en: "01 · USB-C & Power Monitor", sub_zh: "CC 下拉 / ESD / SY8089 Buck / INA226", sub_en: "CC / ESD / SY8089 Buck / INA226" },
+  { src: "assets/showcase_v78/pocketedge_sch_02.jpg", zh: "02 · ESP32-S3 主控与射频", en: "02 · ESP32-S3 & 2.4GHz RF", sub_zh: "0201 退耦 / 40M 晶振 / π 匹配 Y 切换", sub_en: "0201 Decoupling / 40M XTAL / RF Y-Switch" },
+  { src: "assets/showcase_v78/pocketedge_sch_03.jpg", zh: "03 · 音频与传感器外设", en: "03 · Audio & Sensors", sub_zh: "模块化黑色虚线框解耦", sub_en: "Modular dashed frame isolation" },
+  { src: "assets/showcase_v78/pocketedge_sch_04.jpg", zh: "04 · 接口扩展与状态指示", en: "04 · Interfaces & Indicators", sub_zh: "sch_drc = 0 / 0 / 0 原生通过", sub_en: "Native sch_drc = 0 / 0 / 0" }
+];
+
 const BOARDS = [
   {
     slug: "titanedge-s31-4g-nfc-6l",
+    viewerId: "titanedge",
     title: "TitanEdge-S31-4G-NFC 6L",
     subtitle_zh: "ESP32-S31 + 4G/GNSS + NFC + 百兆网口旗舰板（100% 3D · 0-DRC）",
     subtitle_en: "ESP32-S31 + 4G/GNSS + NFC + 100M ETH Flagship (100% 3D · 0-DRC)",
@@ -746,7 +1126,7 @@ const BOARDS = [
       { k_zh: "丝印 / 可焊性", k_en: "Silk / Solderability", v: "S4=0 · sp 0E/0W · sh 0", cls: "ok" },
       { k_zh: "6L 实铜 LVS / 3D", k_en: "6L LVS / 3D", v: "PASS (1,093 孔) · VERIFIED", v_en: "PASS (1,093 drills) · VERIFIED", cls: "ok" }
     ],
-    note_zh: "Wave 7.7 原地外科手术抛光定稿：169 颗阻容感绑定官方 3D 实体、Candis 纯红铜 2 色配色、19 组独立功能 STRING S4=0、3× 光学 Mark；伴生插件 v4.0 体检 94 A，EasyEDA Pro V4.1.128 原生 126 项 DRC 零违规。",
+    note_zh: "Wave 7.7 原地抛光定稿：169 颗阻容感绑定官方 3D 实体、Candis 纯红铜 2 色配色、19 组独立功能 STRING S4=0、3× 光学 Mark；伴生插件 v4.0 体检 94 A，原生 126 项 DRC 零违规。",
     note_en: "Wave 7.7 surgical polish final: 169 passives bound to official 3D solids, Candis pure red-copper 2-color palette, 19 standalone STRING groups S4=0, 3× fiducials; companion plugin v4.0 scores 94 A, native 126-rule DRC = 0.",
     boundary_zh: "诚实边界：沿用 v1 两处 Buck SW 自动网名 $1N79 / $1N80（P26 warn，不影响 LVS）；背面 L4 6 组独立丝印设 mirror:false 保证 WebGPU 3D 正读；尚未实体打样上电。",
     boundary_en: "Boundary: Inherits v1 Buck SW net names $1N79 / $1N80 (P26 warn only, LVS unaffected); 6 bottom L4 strings use mirror:false for forward-readable WebGPU 3D; bring-up pending.",
@@ -754,14 +1134,17 @@ const BOARDS = [
       { id: "iso", zh: "3D 斜视", en: "3D Iso", src: "assets/showcase_v78/titanedge_3d_iso.jpg", meta: "1400×993 · 211.9 KB" },
       { id: "top", zh: "3D 顶视", en: "3D Top", src: "assets/showcase_v78/titanedge_3d_top.jpg", meta: "1400×836 · 295.8 KB" },
       { id: "bottom", zh: "3D 底视", en: "3D Bottom", src: "assets/showcase_v78/titanedge_3d_bottom.jpg", meta: "1400×898 · 241.6 KB" },
+      { id: "biso", zh: "底面斜视", en: "Bottom Iso", src: "assets/showcase_v78/titanedge_3d_bottom_iso.jpg", meta: "1400×695 · 152.7 KB" },
+      { id: "mtop", zh: "顶面 4× 微距", en: "Top 4× Macro", src: "assets/showcase_v78/titanedge_macro_top.jpg", meta: "1400×919 · 268.6 KB" },
+      { id: "mbot", zh: "底面 4× 微距", en: "Bottom 4× Macro", src: "assets/showcase_v78/titanedge_macro_bot.jpg", meta: "1400×980 · 229.5 KB" },
       { id: "2d", zh: "2D 红铜", en: "2D Copper", src: "assets/showcase_v78/titanedge_2d.jpg", meta: "1109×915 · 324.4 KB" },
-      { id: "before_after", zh: "3D 对比", en: "3D Before/After", src: "assets/showcase_v78/titanedge_before_after_3d.jpg", meta: "1400×960 · 339.1 KB" },
       { id: "native_0drc", zh: "原生 0-DRC", en: "Native 0-DRC", src: "assets/showcase_v78/titanedge_native_0drc.jpg", meta: "1200×1302 · 327.1 KB" },
       { id: "plugin_94a", zh: "插件 94 A", en: "Plugin 94 A", src: "assets/showcase_v78/titanedge_plugin_94a.jpg", meta: "1200×1302 · 324.3 KB" }
     ]
   },
   {
     slug: "coreh7-sdram-rf-6l",
+    viewerId: null,
     title: "CoreH7-SDRAM-RF 6L",
     subtitle_zh: "STM32H743 + 背面 32MB SDRAM + SX1262 LoRa 旗舰板",
     subtitle_en: "STM32H743 + Backside 32MB SDRAM + SX1262 LoRa Flagship",
@@ -786,6 +1169,7 @@ const BOARDS = [
   },
   {
     slug: "esp32p4-c6-media-6l-v3",
+    viewerId: "esp32p4",
     title: "ESP32-P4+C6 Media 6L v3",
     subtitle_zh: "多媒体双核 + 11 对高速差分 + 7/7 护栏满铺铜终极版",
     subtitle_en: "Dual-SoC Media + 11 HS Diff Pairs + 7/7 Guarded Pour",
@@ -811,13 +1195,14 @@ const BOARDS = [
   },
   {
     slug: "pocketedge-s3-mini-v2",
+    viewerId: "pocketedge",
     title: "PocketEdge-S3-Mini v2 candis",
     subtitle_zh: "40×30mm 双面 0201 无线 AI 语音终端（±135° RF Y 型切换）",
     subtitle_en: "40×30mm Dual-Sided 0201 AI Voice Terminal",
     specs: [
       { k_zh: "尺寸 / 叠层", k_en: "Size / Stackup", v: "40×30 mm · JLC06161H-3313" },
       { k_zh: "器件构成", k_en: "Components", v: "88 件（含 57×0201）", v_en: "88 parts (57×0201)" },
-      { k_zh: "射频与围栏", k_en: "RF &amp; Fence", v: "陶瓷 + IPEX ±135° Y 型" },
+      { k_zh: "射频与围栏", k_en: "RF & Fence", v: "陶瓷 + IPEX ±135° Y 型", v_en: "Ceramic + IPEX ±135° Y" },
       { k_zh: "原生 DRC", k_en: "Native DRC", v: "sch 0/0/0 · pcb 0 · 5/5 铜皮", v_en: "sch 0/0/0 · pcb 0 · 5/5 pours", cls: "ok" },
       { k_zh: "Wave 7.6.1 门禁", k_en: "Wave 7.6.1 Gate", v: "P21 0E/2W · sp 0E/0W · sh 0", cls: "ok" },
       { k_zh: "6L 实铜 LVS / 3D", k_en: "6L LVS / 3D", v: "PASS (0 err) · VERIFIED", cls: "ok" }
@@ -835,14 +1220,15 @@ const BOARDS = [
   },
   {
     slug: "minipsu-pd65-4l",
+    viewerId: "minipsu",
     title: "MiniPSU-PD65 4L",
     subtitle_zh: "65W USB-C PD + 双同步 Buck 实心 FILL 功率铜块数控电源",
     subtitle_en: "65W USB-C PD + Dual Buck with Solid FILL Power Blocks",
     specs: [
       { k_zh: "尺寸 / 叠层", k_en: "Size / Stackup", v: "68×46 mm · JLC04161H-7628" },
       { k_zh: "器件 / 网络", k_en: "Parts / Nets", v: "99 件 · 56/56 全通", v_en: "99 parts · 56/56 routed" },
-      { k_zh: "走线 / 过孔 / FILL", k_en: "Tracks / Vias / FILL", v: "507 / 198 / 11 铜块" },
-      { k_zh: "审计 / 铜皮", k_en: "Audit / Pours", v: "0E/5W · 8/8 · 0 死铜", cls: "ok" },
+      { k_zh: "走线 / 过孔 / FILL", k_en: "Tracks / Vias / FILL", v: "507 / 198 / 11 铜块", v_en: "507 / 198 / 11 blocks" },
+      { k_zh: "审计 / 铜皮", k_en: "Audit / Pours", v: "0E/5W · 8/8 · 0 死铜", v_en: "0E/5W · 8/8 · 0 dead", cls: "ok" },
       { k_zh: "Wave 7.6.1 门禁", k_en: "Wave 7.6.1 Gate", v: "P21 0E/0W · sp 0E/0W · sh 0", cls: "ok" },
       { k_zh: "4L 实铜 LVS / 3D", k_en: "4L LVS / 3D", v: "PASS (99/99) · VERIFIED", cls: "warn" }
     ],
@@ -859,20 +1245,113 @@ const BOARDS = [
   }
 ];
 
-let lang = "zh";
+let lang = new URLSearchParams(window.location.search).get("lang") === "en" ? "en" : "zh";
+let heroIdx = 0;
 let boardIdx = 0;
 let viewIdx = 0;
+let baSide = "top";
+let baPct = 50;
+
+// Lightbox state
+let lbItems = [];
+let lbIdx = 0;
+let lbZoom = 1;
+let lbTx = 0;
+let lbTy = 0;
+let lbDragging = false;
+let lbLastX = 0;
+let lbLastY = 0;
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function renderSafeCode(text) {
+  return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
 function applyStaticLang() {
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
   document.querySelectorAll("[data-zh][data-en]").forEach((el) => {
-    const val = el.getAttribute(lang === "zh" ? "data-zh" : "data-en");
-    if (val !== null) el.textContent = val;
+    const raw = el.getAttribute(lang === "zh" ? "data-zh" : "data-en");
+    if (raw === null) return;
+    if (raw.includes("`")) el.innerHTML = renderSafeCode(raw);
+    else el.textContent = raw;
   });
+  updateBaLabels();
+}
+
+function renderHeroCard() {
+  const tabs = document.getElementById("hero-tabs");
+  tabs.innerHTML = HERO_VIEWS.map((v, i) =>
+    `<button type="button" class="hc-tab${i === heroIdx ? " active" : ""}" data-hi="${i}">${esc(lang === "zh" ? v.zh : v.en)}</button>`
+  ).join("");
+  tabs.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = () => { heroIdx = Number(btn.dataset.hi); renderHeroCard(); };
+  });
+  const cur = HERO_VIEWS[heroIdx];
+  const img = document.getElementById("hero-img");
+  img.src = cur.src;
+  img.alt = `TitanEdge-S31-4G-NFC — ${lang === "zh" ? cur.zh : cur.en}`;
+}
+
+function updateBaLabels() {
+  const tl = document.getElementById("ba-tag-l");
+  const tr = document.getElementById("ba-tag-r");
+  if (!tl || !tr) return;
+  if (baSide === "top") {
+    tl.textContent = lang === "zh" ? "抛光前 · 缺 163 个 3D 模型" : "BEFORE · 163 bare pads";
+    tr.textContent = lang === "zh" ? "Wave 7.7 后 · 243/243 100% 3D" : "AFTER · 243/243 100% 3D";
+  } else {
+    tl.textContent = lang === "zh" ? "抛光前 · 底面缺阻容 3D 实体" : "BEFORE · Missing passive 3D";
+    tr.textContent = lang === "zh" ? "Wave 7.7 后 · 100% 3D 正读丝印" : "AFTER · 100% 3D clean silk";
+  }
+}
+
+function setBaPct(p) {
+  baPct = Math.max(0, Math.min(100, Number(p)));
+  document.getElementById("ba-after-wrap").style.clipPath = `inset(0 0 0 ${baPct}%)`;
+  document.getElementById("ba-handle").style.left = `${baPct}%`;
+  document.getElementById("ba-range").value = String(Math.round(baPct));
+}
+
+function initSplitCurtain() {
+  const stage = document.getElementById("ba-stage");
+  const range = document.getElementById("ba-range");
+  const topBtn = document.getElementById("ba-top-btn");
+  const botBtn = document.getElementById("ba-bot-btn");
+  let drag = false;
+
+  const moveAt = (clientX) => {
+    const rect = stage.getBoundingClientRect();
+    setBaPct(((clientX - rect.left) / Math.max(rect.width, 1)) * 100);
+  };
+  stage.addEventListener("pointerdown", (e) => {
+    drag = true;
+    stage.setPointerCapture(e.pointerId);
+    moveAt(e.clientX);
+  });
+  stage.addEventListener("pointermove", (e) => { if (drag) moveAt(e.clientX); });
+  stage.addEventListener("pointerup", () => { drag = false; });
+  range.addEventListener("input", () => setBaPct(range.value));
+
+  topBtn.onclick = () => {
+    baSide = "top";
+    topBtn.classList.add("active");
+    botBtn.classList.remove("active");
+    document.getElementById("ba-img-before").src = "assets/showcase_v78/titanedge_top_before.jpg";
+    document.getElementById("ba-img-after").src = "assets/showcase_v78/titanedge_top_after.jpg";
+    updateBaLabels();
+  };
+  botBtn.onclick = () => {
+    baSide = "bot";
+    botBtn.classList.add("active");
+    topBtn.classList.remove("active");
+    document.getElementById("ba-img-before").src = "assets/showcase_v78/titanedge_bot_before.jpg";
+    document.getElementById("ba-img-after").src = "assets/showcase_v78/titanedge_bot_after.jpg";
+    updateBaLabels();
+  };
+  setBaPct(50);
 }
 
 function renderWorkbench() {
@@ -907,11 +1386,23 @@ function renderWorkbench() {
     `<div class="spec-cell"><div class="spec-k">${esc(lang === "zh" ? s.k_zh : s.k_en)}</div>` +
     `<div class="spec-v${s.cls ? " " + s.cls : ""}">${esc(lang === "zh" ? s.v : (s.v_en || s.v))}</div></div>`
   ).join("");
+  const jumpBtn = b.viewerId
+    ? `<button type="button" class="btn btn-primary" id="jump-explorer-btn" data-vid="${esc(b.viewerId)}">${esc(lang === "zh" ? "在全线透视台查看此板走线 →" : "Inspect All Traces in Explorer →")}</button>`
+    : "";
   spec.innerHTML =
     `<div><h3 class="spec-title">${esc(b.title)}</h3><p class="spec-subtitle">${esc(lang === "zh" ? b.subtitle_zh : b.subtitle_en)}</p></div>` +
     `<div class="spec-grid">${cells}</div>` +
     `<div class="note-box">${esc(lang === "zh" ? b.note_zh : b.note_en)}</div>` +
-    `<div class="note-box boundary">${esc(lang === "zh" ? b.boundary_zh : b.boundary_en)}</div>`;
+    `<div class="note-box boundary">${esc(lang === "zh" ? b.boundary_zh : b.boundary_en)}</div>` +
+    jumpBtn;
+
+  const jb = document.getElementById("jump-explorer-btn");
+  if (jb) {
+    jb.onclick = () => {
+      if (window.AgentEdaPcbViewer) window.AgentEdaPcbViewer.loadBoard(jb.dataset.vid);
+      document.getElementById("explorer").scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  }
 
   const thumbs = document.getElementById("thumb-grid");
   thumbs.innerHTML = BOARDS.map((item, i) => {
@@ -931,49 +1422,171 @@ function renderWorkbench() {
   });
 }
 
-function openLightbox(src, cap) {
-  const modal = document.getElementById("lightbox");
-  document.getElementById("lightbox-img").src = src;
-  document.getElementById("lightbox-img").alt = cap;
-  document.getElementById("lightbox-cap").textContent = cap;
-  modal.classList.add("open");
+function renderSchematics() {
+  const grid = document.getElementById("sch-grid");
+  grid.innerHTML = SCHEMATICS.map((s, i) =>
+    `<button type="button" class="sch-card" data-si="${i}">` +
+    `<div class="sch-thumb"><img src="${s.src}" alt="${esc(lang === "zh" ? s.zh : s.en)}" loading="lazy"></div>` +
+    `<div class="sch-cap">${esc(lang === "zh" ? s.zh : s.en)}<small>${esc(lang === "zh" ? s.sub_zh : s.sub_en)}</small></div>` +
+    `</button>`
+  ).join("");
+  grid.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = () => {
+      const items = SCHEMATICS.map((s) => ({
+        src: s.src,
+        cap: `${lang === "zh" ? s.zh : s.en} — ${lang === "zh" ? s.sub_zh : s.sub_en}`
+      }));
+      openLightboxGallery(items, Number(btn.dataset.si));
+    };
+  });
+}
+
+/* Optical Zoom & Pan Lightbox */
+function updateLightboxTransform() {
+  const img = document.getElementById("lightbox-img");
+  img.style.transform = `translate(${lbTx}px, ${lbTy}px) scale(${lbZoom})`;
+  document.getElementById("lb-zoom-val").textContent = `${Math.round(lbZoom * 100)}%`;
+  document.getElementById("lb-stage").style.cursor = lbZoom > 1.05 ? (lbDragging ? "grabbing" : "grab") : "zoom-in";
+}
+
+function renderLightboxItem() {
+  const cur = lbItems[lbIdx];
+  if (!cur) return;
+  const img = document.getElementById("lightbox-img");
+  img.src = cur.src;
+  img.alt = cur.cap;
+  document.getElementById("lightbox-cap").textContent =
+    lbItems.length > 1 ? `[${lbIdx + 1}/${lbItems.length}] ${cur.cap}` : cur.cap;
+  document.getElementById("lb-prev").hidden = lbItems.length <= 1;
+  document.getElementById("lb-next").hidden = lbItems.length <= 1;
+  lbZoom = 1;
+  lbTx = 0;
+  lbTy = 0;
+  updateLightboxTransform();
+}
+
+function openLightboxGallery(items, startIdx) {
+  lbItems = items;
+  lbIdx = startIdx || 0;
+  renderLightboxItem();
+  document.getElementById("lightbox").classList.add("open");
 }
 
 function closeLightbox() {
   document.getElementById("lightbox").classList.remove("open");
 }
 
+function initLightboxEvents() {
+  const stage = document.getElementById("lb-stage");
+  document.getElementById("lightbox-close").onclick = closeLightbox;
+  document.getElementById("lb-zoom-in").onclick = () => { lbZoom = Math.min(4, lbZoom * 1.35); updateLightboxTransform(); };
+  document.getElementById("lb-zoom-out").onclick = () => {
+    lbZoom = Math.max(1, lbZoom / 1.35);
+    if (lbZoom <= 1.02) { lbTx = 0; lbTy = 0; }
+    updateLightboxTransform();
+  };
+  document.getElementById("lb-reset").onclick = () => { lbZoom = 1; lbTx = 0; lbTy = 0; updateLightboxTransform(); };
+  document.getElementById("lb-prev").onclick = (e) => {
+    e.stopPropagation();
+    if (lbItems.length > 1) { lbIdx = (lbIdx - 1 + lbItems.length) % lbItems.length; renderLightboxItem(); }
+  };
+  document.getElementById("lb-next").onclick = (e) => {
+    e.stopPropagation();
+    if (lbItems.length > 1) { lbIdx = (lbIdx + 1) % lbItems.length; renderLightboxItem(); }
+  };
+
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const next = e.deltaY < 0 ? lbZoom * 1.25 : lbZoom / 1.25;
+    lbZoom = Math.max(1, Math.min(4, next));
+    if (lbZoom <= 1.02) { lbTx = 0; lbTy = 0; }
+    updateLightboxTransform();
+  }, { passive: false });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.target.classList.contains("modal-nav")) return;
+    if (lbZoom > 1.05) {
+      lbDragging = true;
+      lbLastX = e.clientX;
+      lbLastY = e.clientY;
+      stage.setPointerCapture(e.pointerId);
+      updateLightboxTransform();
+    } else if (e.target === stage) {
+      closeLightbox();
+    }
+  });
+  stage.addEventListener("pointermove", (e) => {
+    if (!lbDragging) return;
+    lbTx += e.clientX - lbLastX;
+    lbTy += e.clientY - lbLastY;
+    lbLastX = e.clientX;
+    lbLastY = e.clientY;
+    updateLightboxTransform();
+  });
+  stage.addEventListener("pointerup", () => { lbDragging = false; updateLightboxTransform(); });
+
+  document.addEventListener("keydown", (e) => {
+    if (!document.getElementById("lightbox").classList.contains("open")) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowLeft" && lbItems.length > 1) { lbIdx = (lbIdx - 1 + lbItems.length) % lbItems.length; renderLightboxItem(); }
+    else if (e.key === "ArrowRight" && lbItems.length > 1) { lbIdx = (lbIdx + 1) % lbItems.length; renderLightboxItem(); }
+  });
+}
+
+document.getElementById("hero-viewport").onclick = () => {
+  const items = HERO_VIEWS.map((v) => ({
+    src: v.src,
+    cap: `TitanEdge-S31-4G-NFC 6L · ${lang === "zh" ? v.zh : v.en}`
+  }));
+  openLightboxGallery(items, heroIdx);
+};
 document.getElementById("stage-canvas").onclick = () => {
   const b = BOARDS[boardIdx];
-  const v = b.views[viewIdx];
-  openLightbox(v.src, `${b.title} · ${lang === "zh" ? v.zh : v.en} (${v.meta})`);
+  const items = b.views.map((v) => ({
+    src: v.src,
+    cap: `${b.title} · ${lang === "zh" ? v.zh : v.en} (${v.meta})`
+  }));
+  openLightboxGallery(items, viewIdx);
 };
 document.getElementById("stage-canvas").onkeydown = (e) => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); document.getElementById("stage-canvas").click(); }
 };
-document.getElementById("ba3d-figure").onclick = () => {
-  openLightbox(
-    "assets/showcase_v78/titanedge_before_after_3d.jpg",
-    lang === "zh" ? "TitanEdge-S31-4G-NFC v1 · Wave 7.7 3D 标准化与丝印前后对比" : "TitanEdge-S31-4G-NFC v1 · Wave 7.7 3D Standardization Before vs After"
-  );
-};
 document.getElementById("pour-figure").onclick = () => {
-  openLightbox(
-    "assets/showcase_v761/esp32p4_guarded_pour.jpg",
-    lang === "zh" ? "ESP32-P4+C6 Media 6L V2 · L1 护栏外层 GND 满铺铜" : "ESP32-P4+C6 Media 6L V2 · L1 Guarded Outer GND Pour"
-  );
+  openLightboxGallery([{
+    src: "assets/showcase_v761/esp32p4_guarded_pour.jpg",
+    cap: lang === "zh" ? "ESP32-P4+C6 Media 6L V2 · L1 护栏外层 GND 满铺铜" : "ESP32-P4+C6 Media 6L V2 · L1 Guarded Outer GND Pour"
+  }], 0);
 };
-document.getElementById("lightbox-close").onclick = closeLightbox;
-document.getElementById("lightbox").onclick = (e) => { if (e.target.id === "lightbox") closeLightbox(); };
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLightbox(); });
 document.getElementById("lang-toggle").onclick = () => {
   lang = lang === "zh" ? "en" : "zh";
   applyStaticLang();
+  renderHeroCard();
   renderWorkbench();
+  renderSchematics();
+  if (window.AgentEdaPcbViewer) window.AgentEdaPcbViewer.setLang(lang);
 };
 
 applyStaticLang();
+renderHeroCard();
+initSplitCurtain();
 renderWorkbench();
+renderSchematics();
+initLightboxEvents();
+
+if (window.AgentEdaPcbViewer) {
+  window.AgentEdaPcbViewer.init({
+    root: document.getElementById("pv-root"),
+    boardStrip: document.getElementById("pv-board-strip"),
+    toolbar: document.getElementById("pv-toolbar"),
+    canvas: document.getElementById("pv-canvas"),
+    overlay: document.getElementById("pv-overlay"),
+    sideTabs: document.getElementById("pv-side-tabs"),
+    sideBody: document.getElementById("pv-side-body"),
+    telemetry: document.getElementById("pv-telemetry"),
+    lang,
+    defaultBoard: "titanedge"
+  });
+}
 </script>
 </body>
 </html>

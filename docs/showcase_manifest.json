@@ -26,8 +26,16 @@
     "power_fill_special_color": null,
     "max_highlight_classes": 2,
     "classes": [
-      { "hex": "#00FF00", "role_zh": "高速差分对（USB / MIPI / ETH 等）", "role_en": "High-Speed Differential Pairs (USB / MIPI / ETH)" },
-      { "hex": "#FFFF00", "role_zh": "50Ω RF 天线馈线与 π 匹配", "role_en": "50Ω RF Feeds & π-Matching Traces" }
+      {
+        "hex": "#00FF00",
+        "role_zh": "高速差分对（USB / MIPI / ETH 等）",
+        "role_en": "High-Speed Differential Pairs (USB / MIPI / ETH)"
+      },
+      {
+        "hex": "#FFFF00",
+        "role_zh": "50Ω RF 天线馈线与 π 匹配",
+        "role_en": "50Ω RF Feeds & π-Matching Traces"
+      }
     ]
   },
   "boards": [
@@ -39,7 +47,10 @@
       "mcu": "ESP32-S31NRV16 + EG800AK + PN532",
       "stackup": "JLC06161H-3313",
       "layers": 6,
-      "board_mm": [86.0, 58.0],
+      "board_mm": [
+        86.0,
+        58.0
+      ],
       "components": 254,
       "components_bom_3d": "243/243 (100.0%)",
       "nets_routed": "189/189 (100%)",
@@ -62,13 +73,106 @@
       "boundary_zh": "诚实边界：沿用 v1 的两处自动网名 $1N79 / $1N80（Buck SW 节点，P26 记 warn 不影响 LVS）；背面 L4 6 组独立丝印设 mirror:false 保证 WebGPU 3D 正读；尚未实体打样上电验证。",
       "boundary_en": "Honest boundary: inherits two v1 auto net names $1N79 / $1N80 (Buck SW nodes, P26 warn only, LVS unaffected); 6 bottom L4 standalone silkscreen strings use mirror:false for forward-readable WebGPU 3D; physical fab bring-up pending.",
       "views": [
-        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v78/titanedge_3d_iso.jpg", "bytes": 216951, "human": "211.9 KB", "w": 1400, "h": 993 },
-        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v78/titanedge_3d_top.jpg", "bytes": 302901, "human": "295.8 KB", "w": 1400, "h": 836 },
-        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v78/titanedge_3d_bottom.jpg", "bytes": 247410, "human": "241.6 KB", "w": 1400, "h": 898 },
-        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v78/titanedge_2d.jpg", "bytes": 332212, "human": "324.4 KB", "w": 1109, "h": 915 },
-        { "id": "before_after", "label_zh": "3D 对比", "label_en": "3D Before/After", "rel": "assets/showcase_v78/titanedge_before_after_3d.jpg", "bytes": 347266, "human": "339.1 KB", "w": 1400, "h": 960 },
-        { "id": "native_0drc", "label_zh": "原生 0-DRC", "label_en": "Native 0-DRC", "rel": "assets/showcase_v78/titanedge_native_0drc.jpg", "bytes": 334955, "human": "327.1 KB", "w": 1200, "h": 1302 },
-        { "id": "plugin_94a", "label_zh": "插件 94 A", "label_en": "Plugin 94 A", "rel": "assets/showcase_v78/titanedge_plugin_94a.jpg", "bytes": 332118, "human": "324.3 KB", "w": 1200, "h": 1302 }
+        {
+          "id": "iso",
+          "label_zh": "3D 斜视",
+          "label_en": "3D Iso",
+          "rel": "assets/showcase_v78/titanedge_3d_iso.jpg",
+          "bytes": 216951,
+          "human": "211.9 KB",
+          "w": 1400,
+          "h": 993
+        },
+        {
+          "id": "top",
+          "label_zh": "3D 顶视",
+          "label_en": "3D Top",
+          "rel": "assets/showcase_v78/titanedge_3d_top.jpg",
+          "bytes": 302901,
+          "human": "295.8 KB",
+          "w": 1400,
+          "h": 836
+        },
+        {
+          "id": "bottom",
+          "label_zh": "3D 底视",
+          "label_en": "3D Bottom",
+          "rel": "assets/showcase_v78/titanedge_3d_bottom.jpg",
+          "bytes": 247410,
+          "human": "241.6 KB",
+          "w": 1400,
+          "h": 898
+        },
+        {
+          "id": "biso",
+          "label_zh": "底面斜视",
+          "label_en": "Bottom Iso",
+          "rel": "assets/showcase_v78/titanedge_3d_bottom_iso.jpg",
+          "bytes": 156409,
+          "human": "152.7 KB",
+          "w": 1400,
+          "h": 695
+        },
+        {
+          "id": "mtop",
+          "label_zh": "顶面 4× 微距",
+          "label_en": "Top 4× Macro",
+          "rel": "assets/showcase_v78/titanedge_macro_top.jpg",
+          "bytes": 275000,
+          "human": "268.6 KB",
+          "w": 1400,
+          "h": 919
+        },
+        {
+          "id": "mbot",
+          "label_zh": "底面 4× 微距",
+          "label_en": "Bottom 4× Macro",
+          "rel": "assets/showcase_v78/titanedge_macro_bot.jpg",
+          "bytes": 234971,
+          "human": "229.5 KB",
+          "w": 1400,
+          "h": 980
+        },
+        {
+          "id": "2d",
+          "label_zh": "2D 红铜",
+          "label_en": "2D Copper",
+          "rel": "assets/showcase_v78/titanedge_2d.jpg",
+          "bytes": 332212,
+          "human": "324.4 KB",
+          "w": 1109,
+          "h": 915
+        },
+        {
+          "id": "before_after",
+          "label_zh": "3D 对比",
+          "label_en": "3D Before/After",
+          "rel": "assets/showcase_v78/titanedge_before_after_3d.jpg",
+          "bytes": 347266,
+          "human": "339.1 KB",
+          "w": 1400,
+          "h": 960
+        },
+        {
+          "id": "native_0drc",
+          "label_zh": "原生 0-DRC",
+          "label_en": "Native 0-DRC",
+          "rel": "assets/showcase_v78/titanedge_native_0drc.jpg",
+          "bytes": 334955,
+          "human": "327.1 KB",
+          "w": 1200,
+          "h": 1302
+        },
+        {
+          "id": "plugin_94a",
+          "label_zh": "插件 94 A",
+          "label_en": "Plugin 94 A",
+          "rel": "assets/showcase_v78/titanedge_plugin_94a.jpg",
+          "bytes": 332118,
+          "human": "324.3 KB",
+          "w": 1200,
+          "h": 1302
+        }
       ]
     },
     {
@@ -79,7 +183,10 @@
       "mcu": "STM32H743IIT6 (LQFP176)",
       "stackup": "JLC06161H-3313",
       "layers": 6,
-      "board_mm": [72.0, 50.0],
+      "board_mm": [
+        72.0,
+        50.0
+      ],
       "components": 116,
       "nets_routed": "134/134",
       "tracks": 1126,
@@ -98,10 +205,46 @@
       "boundary_zh": "离线 P18 保留 1 条分立 RX 匹配对告警（USB 差分耦合 86.4% PASS）；P20 余 6 处 EPAD off_45 / 2 staircase / 5 detour；尚未进行 VNA 与回板实测。",
       "boundary_en": "Offline P18 flags 1 discrete RX matching warning (USB diff 86.4% PASS); P20 reports 6 EPAD off_45 / 2 staircase / 5 detour; VNA and bring-up pending.",
       "views": [
-        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/coreh7_3d_iso.jpg", "bytes": 245689, "human": "239.9 KB", "w": 1400, "h": 917 },
-        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/coreh7_3d_top.jpg", "bytes": 322499, "human": "314.9 KB", "w": 1400, "h": 870 },
-        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/coreh7_3d_bottom.jpg", "bytes": 194965, "human": "190.4 KB", "w": 1400, "h": 670 },
-        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/coreh7_2d.png", "bytes": 319613, "human": "312.1 KB", "w": 1109, "h": 915 }
+        {
+          "id": "iso",
+          "label_zh": "3D 斜视",
+          "label_en": "3D Iso",
+          "rel": "assets/showcase_v761/coreh7_3d_iso.jpg",
+          "bytes": 245689,
+          "human": "239.9 KB",
+          "w": 1400,
+          "h": 917
+        },
+        {
+          "id": "top",
+          "label_zh": "3D 顶视",
+          "label_en": "3D Top",
+          "rel": "assets/showcase_v761/coreh7_3d_top.jpg",
+          "bytes": 322499,
+          "human": "314.9 KB",
+          "w": 1400,
+          "h": 870
+        },
+        {
+          "id": "bottom",
+          "label_zh": "3D 底视",
+          "label_en": "3D Bottom",
+          "rel": "assets/showcase_v761/coreh7_3d_bottom.jpg",
+          "bytes": 194965,
+          "human": "190.4 KB",
+          "w": 1400,
+          "h": 670
+        },
+        {
+          "id": "2d",
+          "label_zh": "2D 红铜",
+          "label_en": "2D Copper",
+          "rel": "assets/showcase_v761/coreh7_2d.png",
+          "bytes": 319613,
+          "human": "312.1 KB",
+          "w": 1109,
+          "h": 915
+        }
       ]
     },
     {
@@ -112,7 +255,10 @@
       "mcu": "ESP32-P4 + ESP32-C6",
       "stackup": "6L HS Diff + Guarded GND",
       "layers": 6,
-      "board_mm": [76.0, 52.0],
+      "board_mm": [
+        76.0,
+        52.0
+      ],
       "components": 225,
       "nets_routed": "171/171 (100%)",
       "tracks": null,
@@ -131,11 +277,56 @@
       "boundary_zh": "离线与真机双零通过，已导出 Gerber.zip (770.9 KB) / BOM / CPL；待打样回板测试。",
       "boundary_en": "Passed offline and native dual-zero checks with Gerber.zip (770.9 KB) / BOM / CPL exported; physical fab bring-up pending.",
       "views": [
-        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/esp32p4_3d_iso.jpg", "bytes": 318903, "human": "311.4 KB", "w": 1400, "h": 1154 },
-        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/esp32p4_3d_top.jpg", "bytes": 350263, "human": "342.1 KB", "w": 1400, "h": 1032 },
-        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/esp32p4_3d_bottom.jpg", "bytes": 339674, "human": "331.7 KB", "w": 1400, "h": 845 },
-        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/esp32p4_2d.png", "bytes": 226502, "human": "221.2 KB", "w": 737, "h": 608 },
-        { "id": "pour", "label_zh": "L1 护栏铺铜", "label_en": "L1 Guarded Pour", "rel": "assets/showcase_v761/esp32p4_guarded_pour.jpg", "bytes": 356511, "human": "348.2 KB", "w": 1400, "h": 980 }
+        {
+          "id": "iso",
+          "label_zh": "3D 斜视",
+          "label_en": "3D Iso",
+          "rel": "assets/showcase_v761/esp32p4_3d_iso.jpg",
+          "bytes": 318903,
+          "human": "311.4 KB",
+          "w": 1400,
+          "h": 1154
+        },
+        {
+          "id": "top",
+          "label_zh": "3D 顶视",
+          "label_en": "3D Top",
+          "rel": "assets/showcase_v761/esp32p4_3d_top.jpg",
+          "bytes": 350263,
+          "human": "342.1 KB",
+          "w": 1400,
+          "h": 1032
+        },
+        {
+          "id": "bottom",
+          "label_zh": "3D 底视",
+          "label_en": "3D Bottom",
+          "rel": "assets/showcase_v761/esp32p4_3d_bottom.jpg",
+          "bytes": 339674,
+          "human": "331.7 KB",
+          "w": 1400,
+          "h": 845
+        },
+        {
+          "id": "2d",
+          "label_zh": "2D 红铜",
+          "label_en": "2D Copper",
+          "rel": "assets/showcase_v761/esp32p4_2d.png",
+          "bytes": 226502,
+          "human": "221.2 KB",
+          "w": 737,
+          "h": 608
+        },
+        {
+          "id": "pour",
+          "label_zh": "L1 护栏铺铜",
+          "label_en": "L1 Guarded Pour",
+          "rel": "assets/showcase_v761/esp32p4_guarded_pour.jpg",
+          "bytes": 356511,
+          "human": "348.2 KB",
+          "w": 1400,
+          "h": 980
+        }
       ]
     },
     {
@@ -146,7 +337,10 @@
       "mcu": "ESP32-S3",
       "stackup": "JLC06161H-3313",
       "layers": 6,
-      "board_mm": [40.0, 30.0],
+      "board_mm": [
+        40.0,
+        30.0
+      ],
       "components": 88,
       "nets_routed": "100%",
       "tracks": null,
@@ -165,10 +359,46 @@
       "boundary_zh": "离线 eprj3 提示 38 个故意未标 NC 的悬空引脚与 FILL_VBUS_PROT_IN_L1 说明；真机原生双零与 6L 实铜 LVS 均 0 错误。",
       "boundary_en": "Offline eprj3 flags 38 intentionally unmarked NC pins and a FILL_VBUS_PROT_IN_L1 note; native dual-zero DRC and 6L copper LVS report 0 errors.",
       "views": [
-        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/pocketedge_3d_iso.jpg", "bytes": 235339, "human": "229.8 KB", "w": 1400, "h": 931 },
-        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/pocketedge_3d_top.jpg", "bytes": 329552, "human": "321.8 KB", "w": 1297, "h": 1003 },
-        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/pocketedge_3d_bottom.jpg", "bytes": 205240, "human": "200.4 KB", "w": 1327, "h": 751 },
-        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/pocketedge_2d.png", "bytes": 179064, "human": "174.9 KB", "w": 737, "h": 608 }
+        {
+          "id": "iso",
+          "label_zh": "3D 斜视",
+          "label_en": "3D Iso",
+          "rel": "assets/showcase_v761/pocketedge_3d_iso.jpg",
+          "bytes": 235339,
+          "human": "229.8 KB",
+          "w": 1400,
+          "h": 931
+        },
+        {
+          "id": "top",
+          "label_zh": "3D 顶视",
+          "label_en": "3D Top",
+          "rel": "assets/showcase_v761/pocketedge_3d_top.jpg",
+          "bytes": 329552,
+          "human": "321.8 KB",
+          "w": 1297,
+          "h": 1003
+        },
+        {
+          "id": "bottom",
+          "label_zh": "3D 底视",
+          "label_en": "3D Bottom",
+          "rel": "assets/showcase_v761/pocketedge_3d_bottom.jpg",
+          "bytes": 205240,
+          "human": "200.4 KB",
+          "w": 1327,
+          "h": 751
+        },
+        {
+          "id": "2d",
+          "label_zh": "2D 红铜",
+          "label_en": "2D Copper",
+          "rel": "assets/showcase_v761/pocketedge_2d.png",
+          "bytes": 179064,
+          "human": "174.9 KB",
+          "w": 737,
+          "h": 608
+        }
       ]
     },
     {
@@ -179,7 +409,10 @@
       "mcu": "STM32 + TPS54560 / MP2451",
       "stackup": "JLC04161H-7628",
       "layers": 4,
-      "board_mm": [68.0, 46.0],
+      "board_mm": [
+        68.0,
+        46.0
+      ],
       "components": 99,
       "nets_routed": "56/56",
       "tracks": 507,
@@ -198,10 +431,46 @@
       "boundary_zh": "诚实标注：cp4_verify.json 报告 4 条 layerId:12 M3 cutout 重复 Hole otherClearance 提示（物理四角各 1 孔，GKO/3D 已核实），且上游原理图 sch/s5 仍余 19 脚未显式标 NC。",
       "boundary_en": "Honest note: cp4_verify.json logs 4 duplicate layerId:12 M3 cutout Hole otherClearance hints (4 physical corner holes verified in GKO/3D); upstream sch/s5 has 19 unmarked NC pins.",
       "views": [
-        { "id": "iso", "label_zh": "3D 斜视", "label_en": "3D Iso", "rel": "assets/showcase_v761/minipsu_3d_iso.jpg", "bytes": 326020, "human": "318.4 KB", "w": 1400, "h": 995 },
-        { "id": "top", "label_zh": "3D 顶视", "label_en": "3D Top", "rel": "assets/showcase_v761/minipsu_3d_top.jpg", "bytes": 324775, "human": "317.2 KB", "w": 1400, "h": 907 },
-        { "id": "bottom", "label_zh": "3D 底视", "label_en": "3D Bottom", "rel": "assets/showcase_v761/minipsu_3d_bottom.jpg", "bytes": 177528, "human": "173.4 KB", "w": 1400, "h": 716 },
-        { "id": "2d", "label_zh": "2D 红铜", "label_en": "2D Copper", "rel": "assets/showcase_v761/minipsu_2d.png", "bytes": 156237, "human": "152.6 KB", "w": 737, "h": 608 }
+        {
+          "id": "iso",
+          "label_zh": "3D 斜视",
+          "label_en": "3D Iso",
+          "rel": "assets/showcase_v761/minipsu_3d_iso.jpg",
+          "bytes": 326020,
+          "human": "318.4 KB",
+          "w": 1400,
+          "h": 995
+        },
+        {
+          "id": "top",
+          "label_zh": "3D 顶视",
+          "label_en": "3D Top",
+          "rel": "assets/showcase_v761/minipsu_3d_top.jpg",
+          "bytes": 324775,
+          "human": "317.2 KB",
+          "w": 1400,
+          "h": 907
+        },
+        {
+          "id": "bottom",
+          "label_zh": "3D 底视",
+          "label_en": "3D Bottom",
+          "rel": "assets/showcase_v761/minipsu_3d_bottom.jpg",
+          "bytes": 177528,
+          "human": "173.4 KB",
+          "w": 1400,
+          "h": 716
+        },
+        {
+          "id": "2d",
+          "label_zh": "2D 红铜",
+          "label_en": "2D Copper",
+          "rel": "assets/showcase_v761/minipsu_2d.png",
+          "bytes": 156237,
+          "human": "152.6 KB",
+          "w": 737,
+          "h": 608
+        }
       ]
     }
   ],
@@ -223,8 +492,103 @@
       "summary_en": "Ongoing (NOT claimed complete): 47-sheet A3 / 1,497 parts / 6,032 pins s13_modular_verified schematic (0 err / 0 dangling, G_SCH18 282→0, loops 18→0); 12L PCB Stage 3A 683/1,010 nets, 14/14 pours, Clearance=0, 67/67 diff P18 green; Stage 3B 688/1,010 (-372 collar vias, 16/16 pours, ARTWORK_SHORT=0); remaining 327/322 nets gated by through-via ceiling."
     }
   ],
-  "assets_total_files": 24,
-  "assets_total_bytes": 6722187,
+  "assets_total_files": 35,
+  "assets_total_bytes": 9439730,
   "max_single_asset_bytes": 356511,
-  "all_assets_under_350kb": true
+  "all_assets_under_350kb": true,
+  "pcb_viewer": {
+    "datasets": 5,
+    "total_tracks": 27529,
+    "total_vias": 6918,
+    "total_bytes": 1619102,
+    "boards": [
+      {
+        "id": "esp32p4",
+        "title": "ESP32-P4+C6 Media 6L v3",
+        "layers": 6,
+        "components": 225,
+        "tracks": 2957,
+        "vias": 768,
+        "nets": 171,
+        "status": "verified",
+        "rel": "assets/pcb_viewer/esp32p4.json",
+        "bytes": 180003,
+        "human": "175.8 KB"
+      },
+      {
+        "id": "minipsu",
+        "title": "MiniPSU-PD65 4L",
+        "layers": 4,
+        "components": 99,
+        "tracks": 507,
+        "vias": 198,
+        "nets": 56,
+        "status": "verified",
+        "rel": "assets/pcb_viewer/minipsu.json",
+        "bytes": 46833,
+        "human": "45.7 KB"
+      },
+      {
+        "id": "pocketedge",
+        "title": "PocketEdge-S3-Mini v2 candis",
+        "layers": 6,
+        "components": 88,
+        "tracks": 678,
+        "vias": 310,
+        "nets": 71,
+        "status": "verified",
+        "rel": "assets/pcb_viewer/pocketedge.json",
+        "bytes": 54752,
+        "human": "53.5 KB"
+      },
+      {
+        "id": "taishanpi",
+        "title": "泰山派 4M RK3588 12L",
+        "layers": 12,
+        "components": 1497,
+        "tracks": 20111,
+        "vias": 4615,
+        "nets": 1010,
+        "status": "stress_wip",
+        "rel": "assets/pcb_viewer/taishanpi.json",
+        "bytes": 1129155,
+        "human": "1102.7 KB"
+      },
+      {
+        "id": "titanedge",
+        "title": "TitanEdge-S31-4G-NFC 6L",
+        "layers": 6,
+        "components": 254,
+        "tracks": 3276,
+        "vias": 1027,
+        "nets": 189,
+        "status": "verified",
+        "rel": "assets/pcb_viewer/titanedge.json",
+        "bytes": 208359,
+        "human": "203.5 KB"
+      }
+    ]
+  },
+  "split_curtain_pairs": [
+    {
+      "side": "top",
+      "before": "assets/showcase_v78/titanedge_top_before.jpg",
+      "after": "assets/showcase_v78/titanedge_top_after.jpg"
+    },
+    {
+      "side": "bottom",
+      "before": "assets/showcase_v78/titanedge_bot_before.jpg",
+      "after": "assets/showcase_v78/titanedge_bot_after.jpg"
+    }
+  ],
+  "schematic_gallery": [
+    "assets/showcase_v78/pocketedge_sch_01.jpg",
+    "assets/showcase_v78/pocketedge_sch_02.jpg",
+    "assets/showcase_v78/pocketedge_sch_03.jpg",
+    "assets/showcase_v78/pocketedge_sch_04.jpg"
+  ],
+  "ibom_flagship": {
+    "rel": "assets/ibom_titanedge.html",
+    "bytes": 329901
+  }
 }
