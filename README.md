@@ -16,7 +16,7 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（协议基线 `v2.0.0` · 当前里程碑 **`Wave 7.8`** · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零黑盒自主画板底座、物理验证 MCP 平台与伴生扩展（`v4.0.0` · 里程碑 **`Wave 7.8`** · `47` 现役 MCP 工具 + `.eext v4.0.0` 伴生扩展）：**
 
 - **去黑盒架构（「真眼 · 真尺 · 铁闸」）**：已于 `v7.0` 物理移除全部 **12 个废弃自动布局/布线/寻优求解器**（净减 **`70,820`** 行旧代码，历史 `auto-layout` / `pcb-place` / `pcb-route` 调用固定返回退出码 `2` 并引导切回自主路径）。决策权 100% 归工程师与 Agent：
   1. **真眼（感知与真机 WebGPU 3D 直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema **`47/47/47`** 零违例）+ 嘉立创专业版伴生扩展 **`v4.0.0`**（[`extension/`](extension/README.md)）+ **Wave 7.5.1 真机 WebGPU 4 视角 3D 截图（`mil` 视距 + 自动裁边 `review_3d: VERIFIED`）**。

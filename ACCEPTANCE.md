@@ -2,7 +2,7 @@
 
 **当前验收边界**：[W0–W1 离线回归](docs/W01_VERIFICATION.md) 分开统计 24 个既有对象变异与 G01–G24 文件/几何对照；[W2 实铜验证](docs/W02_ARTWORK_LVS.md) 覆盖 RS-274X 铜区、清除极性与孔壁连通（缺 Shapely 时返 `UNMEASURED` / 退出码 `2`）；[W3](docs/W03_NATIVE_VERIFICATION.md) 验证 4L/6L 原生制造包与参考面核查；[W4](docs/W04_SPICE_VERIFICATION.md) 落地受控 `ngspice` 数值仿真验收；[W5](docs/W05_CANDIDATE_OPTIMIZER.md) 记录历史多候选优化对照；[W6](docs/W06_MODULE_CONTRACTS.md) 落地四类可复用模块契约。`all_cases_verified: true` 表示 4 套案例均达到预期断言（含故意埋坑版被准确拦截）。
 
-> 参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（插件 / CLI / SDK / MCP）** ｜ 当前基线：**`Wave 7.8`（`e1a01de` · 协议 `v2.0.0` · `47` 现役 MCP 工具 · `19` 模式尺子 · `.eext v4.0.0`）**
+> 参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（插件 / CLI / SDK / MCP）** ｜ 当前基线：**`v4.0.0 · Wave 7.8`（`47` 现役 MCP 工具 · `19` 模式尺子 · `.eext v4.0.0`）**
 > 本表严格对应立项申报核心目标与提交要求，所有状态均以可复现命令与真实输出证据为准。
 
 ## 一、核心工程目标完成度对照表

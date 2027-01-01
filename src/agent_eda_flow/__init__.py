@@ -1,4 +1,4 @@
-"""agent-eda-flow: Agent-native EasyEDA Pro (`.eprj3`/`.epro2`) Full-Stack Hardware Engineering & Verification MCP Platform (v2.0.0): Datasheet-Grade Multi-Unit & Orthogonal-Wired Schematics, 5-Island 4-Edge Modular PCB Engine, 112/112 Live SYS_LIB Verified Catalog & Zero-Fake-Green Full-Stack Sign-Off."""
+"""agent-eda-flow: Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3`/`.epro2`) Full-Stack Hardware Engineering & Verification MCP Platform (v4.0.0 · Wave 7.8): 47 MCP Tools, 19-Mode Deterministic PCB Rulers, Declarative Schematic Composition, RS-274X Copper LVS & Companion Extension v4.0.0."""
 
 import tomllib
 from importlib.metadata import version

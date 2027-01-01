@@ -13,7 +13,7 @@ Offline checks report a scoped tri-state verdict (`PASS / FAIL / UNMEASURED`, ex
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![Milestone](https://img.shields.io/badge/Milestone-Wave_7.8-0E6B47.svg)](#wave-75--78-milestones)
 
-**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v2.0.0` Protocol · **`Wave 7.8`** · `47` active MCP tools + `.eext v4.0.0`):**
+**Zero-Black-Box Agent-Authored EasyEDA Pro (`.eprj3` / `.epro2`) Base, Physical Verification MCP Platform & Companion Extension (`v4.0.0` · **`Wave 7.8`** · `47` active MCP tools + `.eext v4.0.0`):**
 
 - **12 Legacy Auto-Solvers Physically Removed (`v7.0`, `-70,820` lines)**: `pcb-place`, `pcb-route`, and `auto-layout` always exit `2` with guidance toward explicit Agent-authored commands (`signal`, `sch-compose`, `draw-sch`, `pcb-ruler`, `draw-pcb`).
 - **Zero Runtime Dependencies**: `dependencies = []` in `pyproject.toml`; pure Python 3.11+ reads and writes V4 `.eprj3` / `.epro2` in `<0.5s`. `lceda-pro` Desktop CLI is used exclusively for `SYS_LIB` pin inspection, pour rebuild, WebGPU 3D / 2D capture, native DRC, and Gerber/BOM/CPL export (never auto-place / auto-route).

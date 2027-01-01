@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "agent-eda-flow"
-version = "2.0.0"
+version = "4.0.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

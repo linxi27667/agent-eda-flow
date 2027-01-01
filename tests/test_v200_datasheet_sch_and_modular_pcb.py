@@ -51,7 +51,7 @@ def _make_pcb(
 
 def test_v200_version_and_syslib_audited_catalog() -> None:
     """P0-3 & version check: 112/112 SYS_LIB audit repaired all 10 legacy bad LCSC IDs and added bare ESP32-S3."""
-    assert __version__ == "2.0.0"
+    assert __version__ == "4.0.0"
 
     banned_bad_lcsc = {
         "C356702",
