@@ -58,8 +58,36 @@ MM_TO_MIL = 1.0 / MIL_TO_MM
 
 DEFAULT_EXTENDED_FEE_CNY = 15.0
 FREE_BOARD_LIMIT_MM = 100.0
+SIX_LAYER_GLOBAL_PROMO_LIMIT_MM = 50.0
+FREE_BOARD_MIN_DIM_MM = 10.0
 
-_IGNORED_MECH_RE = re.compile(r"^(TP|MARK|MH|H|FID|LOGO|NT)\d*$", re.IGNORECASE)
+_IGNORED_MECH_RE = re.compile(
+    r"^(?:(?:TP|TESTPOINT|MARK|FIDUCIAL|FID|MH|MTH|HOLE|LOGO|NT|NETTIE|FRAME)(?:$|[\d_-].*)|H\d+)$",
+    re.IGNORECASE,
+)
+_NON_BOM_MECH_FP_RE = re.compile(
+    r"(?:^|[\s_\-])(?:MARK[-_]?POINT|FIDUCIAL|MOUNTING[-_]?HOLE|NPTH[-_]?HOLE|"
+    r"TEST[-_]?POINT|NET[-_]?TIE|LOGO[-_]?SILK|BOARD[-_]?FRAME)(?:$|[\s_\-\d])",
+    re.IGNORECASE,
+)
+_DNP_TEXT_RE = re.compile(
+    r"(?:^|[\s_\-/(\[])(?:DNP|DO[\s_-]?NOT[\s_-]?POPULATE|DNI|NO[\s_-]?FIT)(?:$|[\s_\-/)\]])|不贴|空贴",
+    re.IGNORECASE,
+)
+_EXPLICIT_SMD_RE = re.compile(
+    r"(?:SMD|SMT|卧贴|立贴|贴片|TYPE-?C|USB-?C|FPC|FFC|"
+    r"SOIC|SOP|SSOP|TSSOP|QFN|DFN|LQFP|QFP|BGA|LGA|SOT-?\d+|SOD-?\d+|MSOP|QSOP|TSOP|"
+    r"01005|0201|0402|0603|0805|1206)",
+    re.IGNORECASE,
+)
+_GENERIC_PCB_TITLES = frozenset({"pcb", "pcb1", "board", "board1", "sheet1", "untitled"})
+_VERIFIED_EXTRA_BASIC_PARTS: dict[str, dict[str, Any]] = {
+    "C25756": {"kind": "R", "pkg": "0402", "val": 15000.0, "label": "15kΩ ±1% 0402 (UNI-ROYAL 0402WGF1502TCE)"},
+    "C13167": {"kind": "R", "pkg": "0603", "val": 2700.0, "label": "2.7kΩ ±1% 0603 (UNI-ROYAL 0603WAF2701T5E)"},
+    "C1548": {"kind": "C", "pkg": "0402", "val": 1.5e-11, "label": "15pF 50V C0G 0402 (Fenghua Basic)"},
+    "C1603": {"kind": "C", "pkg": "0603", "val": 2.2e-10, "label": "220pF 50V X7R 0603 (Samsung Basic)"},
+    "C78284": {"kind": "Q", "pkg": "SOT-23", "val": 0.0, "label": "BSS138 50V/220mA SOT-23 N-MOS (CJ Basic)"},
+}
 _PKG_RE = re.compile(
     r"(?<![A-Z0-9])(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512|"
     r"SOT-?23(?:-\d+)?|SOT-?223|SOT-?89|SOIC-?\d+|SOP-?\d+|SSOP-?\d+|TSSOP-?\d+|"
@@ -123,6 +151,7 @@ _ACTIVE_BASIC_MPN_HINTS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\b1N4148W", re.I), "C2128", "1N4148WS SOD-323 Switching Diode (Basic)"),
     (re.compile(r"\bAO3400", re.I), "C20917", "AO3400A SOT-23 N-MOS (Basic)"),
     (re.compile(r"\bAO3401", re.I), "C15127", "AO3401A SOT-23 P-MOS (Basic)"),
+    (re.compile(r"\bBSS138\b", re.I), "C78284", "BSS138 50V/220mA SOT-23 N-MOS (Basic)"),
     (re.compile(r"\bMMBT3904", re.I), "C20526", "MMBT3904 SOT-23 NPN (Basic)"),
     (re.compile(r"\bS8050\b", re.I), "C2146", "S8050 SOT-23 NPN (Basic)"),
     (re.compile(r"\bMMBT5551", re.I), "C2145", "MMBT5551 SOT-23 160V NPN (Basic)"),
@@ -176,8 +205,237 @@ def _extract_ref_kind(des: str) -> str:
     return pref
 
 
+def _clean_placeholder_value(val: str, mpn: str = "") -> str:
+    """Strip EasyEDA Pro unresolved template placeholders such as `={Manufacturer Part}`."""
+    s = str(val or "").strip()
+    if not s or (s.startswith("={") and s.endswith("}")):
+        return ""
+    return s
+
+
+def _is_dnp_entry(
+    *,
+    dnp_flag: str = "",
+    fitted_flag: str = "",
+    value: str = "",
+    comment: str = "",
+    mpn: str = "",
+) -> bool:
+    if str(dnp_flag or "").strip().lower() in {"yes", "true", "1", "dnp", "dni", "是"}:
+        return True
+    if str(fitted_flag or "").strip().lower() in {"no", "false", "0", "否", "dnp", "dni"}:
+        return True
+    combined = f"{value} {comment} {mpn}".strip()
+    if combined and _DNP_TEXT_RE.search(combined):
+        return True
+    val_u = str(value or "").strip().upper()
+    if val_u in {"NC", "N/C", "N.C.", "UNPOPULATED", "NOT POPULATED"}:
+        return True
+    return False
+
+
+def _is_non_bom_mechanical(
+    designator: str,
+    *,
+    footprint: str = "",
+    mpn: str = "",
+    value: str = "",
+    pad_count: int | None = None,
+    lcsc: str = "",
+) -> bool:
+    des = str(designator or "").strip()
+    if des and _IGNORED_MECH_RE.match(des):
+        return True
+    meta = f"{footprint} {mpn} {value}".strip()
+    if meta and _NON_BOM_MECH_FP_RE.search(meta):
+        return True
+    if pad_count == 0 and not str(lcsc or "").strip():
+        return True
+    return False
+
+
+def _extract_cap_voltage_v(text: str) -> float | None:
+    s = str(text or "")
+    m_kv = re.search(r"(?<![A-Z0-9])(\d+(?:\.\d+)?)\s*KV(?:DC)?(?![A-Z0-9])", s, re.IGNORECASE)
+    if m_kv:
+        try:
+            v = float(m_kv.group(1)) * 1000.0
+            return v if 100.0 <= v <= 10000.0 else None
+        except ValueError:
+            return None
+    m = re.search(r"(?<![A-Z0-9])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Z0-9])", s, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        v = float(m.group(1))
+        return v if 1.0 <= v <= 10000.0 else None
+    except ValueError:
+        return None
+
+
+def _is_c0g_dielectric(text: str) -> bool:
+    return bool(re.search(r"\b(?:C0G|COG|NP0|NPO)\b", str(text or ""), re.IGNORECASE))
+
+
+def _point_inside_smd_pad(vx: float, vy: float, pad: Any) -> bool:
+    """Exact hit test of via center `(vx, vy)` inside a possibly rotated SMD pad."""
+    dx = vx - float(pad.x)
+    dy = vy - float(pad.y)
+    lw = float(getattr(pad, "pad_local_w", 0.0) or 0.0)
+    lh = float(getattr(pad, "pad_local_h", 0.0) or 0.0)
+    ang = float(getattr(pad, "pad_angle", 0.0) or 0.0)
+    if lw > 0.0 and lh > 0.0:
+        if abs(ang % 360.0) > 1e-6:
+            rad = math.radians(-ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            lx = dx * ca - dy * sa
+            ly = dx * sa + dy * ca
+        else:
+            lx, ly = dx, dy
+        hw, hh = 0.5 * lw, 0.5 * lh
+    else:
+        lx, ly = dx, dy
+        hw, hh = 0.5 * float(pad.width), 0.5 * float(pad.height)
+    if hw <= 0.0 or hh <= 0.0:
+        return False
+    shape = str(getattr(pad, "pad_shape", "RECT") or "RECT").upper()
+    if shape in {"ELLIPSE", "CIRCLE", "ROUND"}:
+        return (lx / hw) ** 2 + (ly / hh) ** 2 <= 1.0 + 1e-6
+    return abs(lx) <= hw + 1e-6 and abs(ly) <= hh + 1e-6
+
+
+def _extract_gerber_min_trace_mil(fab_pkg: FabPackage) -> float | None:
+    """Compute true minimum copper trace width (mil) from RS-274X Gerber, excluding pour-border strokes.
+
+    EasyEDA Pro emits a thin `3.0~4.0 mil` circular aperture outline stroke immediately around every
+    `G36*...G37*` filled copper pour polygon. Those strokes are part of solid copper pour boundaries,
+    not standalone etched traces. Excluding dark `draw` ops whose endpoints lie on dark `region`
+    vertices on the same copper layer recovers the exact routed trace width without false positives.
+    """
+    filtered_widths_mm: list[float] = []
+    fallback_widths_mm: list[float] = []
+    quant_nm = 10_000  # 10 um quantization for vertex coincidence
+
+    for ld in fab_pkg.copper_layers.values():
+        if ld.operations:
+            reg_pts: set[tuple[int, int]] = set()
+            for op in ld.operations:
+                if op.kind == "region" and op.dark:
+                    for poly in op.paths:
+                        for px, py in poly:
+                            reg_pts.add((round(px / quant_nm), round(py / quant_nm)))
+            for op in ld.operations:
+                if op.kind != "draw" or not op.dark or not op.aperture:
+                    continue
+                w_mm = op.aperture.width / 1_000_000.0
+                if w_mm <= 0.0:
+                    continue
+                fallback_widths_mm.append(w_mm)
+                if reg_pts:
+                    on_reg = True
+                    for path in op.paths:
+                        if not path:
+                            continue
+                        p0 = (round(path[0][0] / quant_nm), round(path[0][1] / quant_nm))
+                        p1 = (round(path[-1][0] / quant_nm), round(path[-1][1] / quant_nm))
+                        if p0 not in reg_pts or p1 not in reg_pts:
+                            on_reg = False
+                            break
+                    if on_reg:
+                        continue
+                filtered_widths_mm.append(w_mm)
+        else:
+            for seg in ld.segments:
+                if seg.width_mm > 0.0:
+                    filtered_widths_mm.append(seg.width_mm)
+                    fallback_widths_mm.append(seg.width_mm)
+
+    use_widths = filtered_widths_mm or fallback_widths_mm
+    if not use_widths:
+        return None
+    return round(min(use_widths) * MM_TO_MIL, 2)
+
+
+def _detect_gerber_vippo(fab_pkg: FabPackage) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect Via-in-Pad hits directly from standalone Gerber outer-layer flashes + Excellon drills."""
+    top_flashes = fab_pkg.copper_layers[1].flashes if 1 in fab_pkg.copper_layers else []
+    bot_flashes = fab_pkg.copper_layers[2].flashes if 2 in fab_pkg.copper_layers else []
+    if not top_flashes and not bot_flashes:
+        return [], []
+
+    def _index_flashes(fls: list[Any]) -> dict[tuple[int, int], list[Any]]:
+        grid: dict[tuple[int, int], list[Any]] = {}
+        for fl in fls:
+            if max(fl.w_mm, fl.h_mm) <= 0.0:
+                continue
+            x1 = int(math.floor((fl.x_mm - 0.5 * fl.w_mm) / 0.5))
+            x2 = int(math.floor((fl.x_mm + 0.5 * fl.w_mm) / 0.5))
+            y1 = int(math.floor((fl.y_mm - 0.5 * fl.h_mm) / 0.5))
+            y2 = int(math.floor((fl.y_mm + 0.5 * fl.h_mm) / 0.5))
+            if (x2 - x1 + 1) * (y2 - y1 + 1) > 400:
+                continue
+            for gx in range(x1, x2 + 1):
+                for gy in range(y1, y2 + 1):
+                    grid.setdefault((gx, gy), []).append(fl)
+        return grid
+
+    top_grid = _index_flashes(top_flashes)
+    bot_grid = _index_flashes(bot_flashes)
+    vip_sig: list[dict[str, Any]] = []
+    vip_th: list[dict[str, Any]] = []
+
+    for d in fab_pkg.drills:
+        if not d.plated or d.end_mm is not None or d.diam_mm <= 0.0 or d.diam_mm > 0.45:
+            continue
+        gx, gy = int(math.floor(d.x_mm / 0.5)), int(math.floor(d.y_mm / 0.5))
+        t_hits = [
+            fl for fl in top_grid.get((gx, gy), ())
+            if abs(d.x_mm - fl.x_mm) <= 0.5 * fl.w_mm + 1e-4 and abs(d.y_mm - fl.y_mm) <= 0.5 * fl.h_mm + 1e-4
+        ]
+        b_hits = [
+            fl for fl in bot_grid.get((gx, gy), ())
+            if abs(d.x_mm - fl.x_mm) <= 0.5 * fl.w_mm + 1e-4 and abs(d.y_mm - fl.y_mm) <= 0.5 * fl.h_mm + 1e-4
+        ]
+        matched = False
+        for side_lbl, hits, opp in (("Top", t_hits, b_hits), ("Bottom", b_hits, t_hits)):
+            for fl in hits:
+                # Ignore standard circular via annular ring centered on the drill
+                is_via_ring = (
+                    fl.shape == "C"
+                    and math.hypot(d.x_mm - fl.x_mm, d.y_mm - fl.y_mm) <= 0.05
+                    and fl.w_mm <= max(0.75, d.diam_mm + 0.45)
+                )
+                if is_via_ring:
+                    continue
+                # Ignore through-hole pads that have an identical centered pad on the opposite outer layer
+                has_matching_th = any(
+                    math.hypot(fl.x_mm - of.x_mm, fl.y_mm - of.y_mm) <= 0.05
+                    and abs(fl.w_mm - of.w_mm) <= 0.05
+                    and abs(fl.h_mm - of.h_mm) <= 0.05
+                    for of in opp
+                )
+                if has_matching_th:
+                    continue
+                is_thermal = min(fl.w_mm, fl.h_mm) >= 1.4 and (fl.w_mm * fl.h_mm) >= 2.25
+                hit = {
+                    "via_id": f"{d.source_file}:{d.line}",
+                    "net": "",
+                    "pad": f"{side_lbl}@({d.x_mm:.2f},{d.y_mm:.2f})mm",
+                    "thermal_pad": is_thermal,
+                }
+                if is_thermal:
+                    vip_th.append(hit)
+                else:
+                    vip_sig.append(hit)
+                matched = True
+                break
+            if matched:
+                break
+    return vip_sig, vip_th
+
+
 def _load_merged_basic_catalog() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], list[tuple[str, float, str]]]]:
-    """Merge `jlcpcb_basic_parts.json` and `standard_parts.json` (`basic=True`) into one lookup."""
+    """Merge `jlcpcb_basic_parts.json`, verified `standard_parts.json` (`basic=True`), and verified extras."""
     db = load_basic_db()
     basic_map: dict[str, dict[str, Any]] = {
         k.upper(): dict(v) for k, v in (db.get("parts") or {}).items()
@@ -196,13 +454,17 @@ def _load_merged_basic_catalog() -> tuple[dict[str, dict[str, Any]], dict[tuple[
         kind = {"resistor": "R", "capacitor": "C", "diode": "D", "led": "LED", "inductor": "L"}.get(cat, "U")
         pkg = _normalize_pkg(str(item.get("footprint") or ""))
         val_num = parse_eng_value(str(item.get("value") or ""), expected_kind=kind) if kind in {"R", "C"} else 0.0
+        # Verified `standard_parts.json` (SYS_LIB LCSC verified) overrides stale entries on conflict
+        basic_map[code] = {
+            "kind": kind,
+            "pkg": pkg,
+            "val": float(val_num) if val_num is not None else 0.0,
+            "label": f"{item.get('value', '')} {pkg} ({item.get('mpn', code)})".strip(),
+        }
+
+    for code, meta in _VERIFIED_EXTRA_BASIC_PARTS.items():
         if code not in basic_map:
-            basic_map[code] = {
-                "kind": kind,
-                "pkg": pkg,
-                "val": float(val_num) if val_num is not None else 0.0,
-                "label": f"{item.get('value', '')} {pkg} ({item.get('mpn', code)})".strip(),
-            }
+            basic_map[code] = dict(meta)
 
     by_kind_pkg: dict[tuple[str, str], list[tuple[str, float, str]]] = {}
     for code, meta in sorted(basic_map.items()):
@@ -281,12 +543,27 @@ def _compute_min_trace_spacing_mil(tracks: list[PcbTrack]) -> float | None:
             bboxes.append((x1, y1, x2, y2))
             gx1, gx2 = int(math.floor(x1 / cell)), int(math.floor(x2 / cell))
             gy1, gy2 = int(math.floor(y1 / cell)), int(math.floor(y2 / cell))
-            # Avoid blowing up grid on very long board-spanning tracks by stepping bounded cells
-            if (gx2 - gx1 + 1) * (gy2 - gy1 + 1) > 400:
-                continue
-            for gx in range(gx1, gx2 + 1):
-                for gy in range(gy1, gy2 + 1):
-                    grid.setdefault((gx, gy), []).append(idx)
+            if (gx2 - gx1 + 1) * (gy2 - gy1 + 1) <= 400:
+                for gx in range(gx1, gx2 + 1):
+                    for gy in range(gy1, gy2 + 1):
+                        grid.setdefault((gx, gy), []).append(idx)
+            else:
+                # DDA stepping along long diagonal traces so zero board-spanning nets are skipped
+                seg_len = math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+                steps = max(1, int(math.ceil(seg_len / (cell * 0.5))))
+                r_cells = max(1, int(math.ceil(hw / cell)))
+                visited: set[tuple[int, int]] = set()
+                for s in range(steps + 1):
+                    u = s / steps
+                    px = t.x1 + (t.x2 - t.x1) * u
+                    py = t.y1 + (t.y2 - t.y1) * u
+                    cgx = int(math.floor(px / cell))
+                    cgy = int(math.floor(py / cell))
+                    for dgx in range(-r_cells, r_cells + 1):
+                        for dgy in range(-r_cells, r_cells + 1):
+                            visited.add((cgx + dgx, cgy + dgy))
+                for cell_key in visited:
+                    grid.setdefault(cell_key, []).append(idx)
 
         seen_pairs: set[tuple[int, int]] = set()
         for bucket in grid.values():
@@ -412,13 +689,27 @@ def _parse_rich_bom_csv(bom_path: Path) -> list[dict[str, Any]]:
                     return val
             return ""
 
-        dnp_flag = _pick("dnp", "do not populate", "不贴片").lower()
-        fitted_flag = _pick("add into bom", "addintobom", "fitted", "populate", "贴片").lower()
-        if dnp_flag in {"yes", "true", "1", "dnp", "是"} or fitted_flag in {"no", "false", "0", "否", "dnp"}:
+        dnp_flag = _pick("dnp", "do not populate", "不贴片")
+        fitted_flag = _pick("add into bom", "addintobom", "fitted", "populate", "贴片")
+        lcsc = _pick("lcsc part #", "lcsc part name", "lcsc part", "lcsc", "supplier part", "立创商城编号", "jlcpcb part #").upper()
+        mpn = _pick("manufacturer part", "mpn", "型号", "part number")
+        comment = _pick("comment", "备注")
+        val_raw = _pick("value", "值", "comment")
+        val = _clean_placeholder_value(val_raw, mpn)
+        fp = _pick("footprint", "封装", "package", "footprintname")
+
+        if _is_dnp_entry(dnp_flag=dnp_flag, fitted_flag=fitted_flag, value=val_raw, comment=comment, mpn=mpn):
             continue
 
         des_raw = _pick("designator", "位号", "refdes", "reference", "ref", "元件位号")
-        refs = [x.strip() for x in re.split(r"[,;\s]+", des_raw) if x.strip() and not _IGNORED_MECH_RE.match(x.strip())]
+        raw_refs = [x.strip() for x in re.split(r"[,;\s]+", des_raw) if x.strip()]
+        refs = [x for x in raw_refs if not _is_non_bom_mechanical(x, footprint=fp, mpn=mpn, value=val, lcsc=lcsc)]
+        # If the row had explicit designators and ALL of them were mechanical/fiducial/test-points, skip it!
+        if raw_refs and not refs:
+            continue
+        if not raw_refs and _is_non_bom_mechanical("", footprint=fp, mpn=mpn, value=val, lcsc=lcsc):
+            continue
+
         qty_raw = _pick("quantity", "qty", "数量")
         try:
             qty = int(re.search(r"\d+", qty_raw).group(0)) if qty_raw and re.search(r"\d+", qty_raw) else len(refs)
@@ -426,14 +717,12 @@ def _parse_rich_bom_csv(bom_path: Path) -> list[dict[str, Any]]:
             qty = len(refs)
         if not refs and qty <= 0:
             continue
-        lcsc = _pick("lcsc part #", "lcsc part name", "lcsc part", "lcsc", "supplier part", "立创商城编号", "jlcpcb part #").upper()
-        mpn = _pick("manufacturer part", "mpn", "型号", "part number")
-        val = _pick("value", "值", "comment")
-        fp = _pick("footprint", "封装", "package", "footprintname")
+        # When some mechanical refs were filtered out of a mixed row, clamp qty to remaining valid refs
+        eff_qty = len(refs) if (raw_refs and len(refs) < len(raw_refs)) else max(qty, len(refs), 1)
         rows.append(
             {
                 "designators": refs or [f"PART_{len(rows) + 1}"],
-                "qty": max(qty, len(refs), 1),
+                "qty": eff_qty,
                 "lcsc": lcsc,
                 "mpn": mpn,
                 "value": val,
@@ -441,6 +730,42 @@ def _parse_rich_bom_csv(bom_path: Path) -> list[dict[str, Any]]:
             }
         )
     return rows
+
+
+def _parse_rich_cpl_csv(cpl_path: Path) -> list[dict[str, Any]]:
+    """Parse CPL CSV/TSV preserving side (`layer_id`), optional `footprint`, and optional `smd` flag."""
+    text = _decode_text_bytes(cpl_path.read_bytes())
+    base_rows = parse_cpl_text(text)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return base_rows
+    delim = "\t" if "\t" in lines[0] else ","
+    extra_by_des: dict[str, dict[str, Any]] = {}
+    try:
+        reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delim)
+        for r in reader:
+            clean = {str(k or "").strip().lstrip("\ufeff").lower(): str(v or "").strip() for k, v in r.items() if k is not None}
+            des = clean.get("designator") or clean.get("位号") or clean.get("ref") or ""
+            if not des:
+                continue
+            fp = clean.get("footprint") or clean.get("封装") or clean.get("package") or ""
+            smd_s = (clean.get("smd") or "").strip().lower()
+            is_smd: bool | None = None
+            if smd_s in {"yes", "true", "1", "smd", "是"}:
+                is_smd = True
+            elif smd_s in {"no", "false", "0", "th", "tht", "否"}:
+                is_smd = False
+            extra_by_des[des] = {"footprint": fp, "is_smd": is_smd}
+    except Exception:
+        extra_by_des = {}
+    for row in base_rows:
+        ext = extra_by_des.get(str(row.get("designator") or "").strip())
+        if ext:
+            if ext.get("footprint"):
+                row["footprint"] = ext["footprint"]
+            if ext.get("is_smd") is not None:
+                row["is_smd"] = ext["is_smd"]
+    return base_rows
 
 
 def _detect_input_kind(path: Path) -> str:
@@ -574,10 +899,18 @@ def _analyze_pcb_process(
                                 "plated": bool(p.plated),
                             }
                         )
-                    # Castellated half-hole detection: plated TH pad sitting right on board outline
-                    if p.plated and width_mm is not None and not _IGNORED_MECH_RE.match(des):
+                    # Castellated half-hole detection: round plated TH pad whose drill cuts the board outline
+                    if (
+                        p.plated
+                        and not is_slot
+                        and width_mm is not None
+                        and not _is_non_bom_mechanical(
+                            des, footprint=comp.footprint_name, mpn=comp.mpn, value=comp.value, lcsc=comp.lcsc
+                        )
+                    ):
                         d_edge = _pt_to_outline_dist_mil(p.x, p.y, pcb.board_outline, pcb.board_bbox)
-                        if d_edge <= 14.0:
+                        drill_cut_lim = min(14.0, max(6.0, 0.5 * p.hole_d + 2.0))
+                        if d_edge <= drill_cut_lim:
                             castellated_hits.append(
                                 {
                                     "ref": f"{des}.{p.num}",
@@ -620,13 +953,10 @@ def _analyze_pcb_process(
                         }
                     )
 
-        # Via-in-pad check (vias landing strictly inside SMD pads)
+        # Via-in-pad check (vias landing inside SMD pads in exact pad-local rotated geometry)
         for v in all_vias:
             for des, p, is_thermal in smd_pads:
-                if (
-                    abs(v.x - p.x) <= 0.5 * p.width
-                    and abs(v.y - p.y) <= 0.5 * p.height
-                ):
+                if _point_inside_smd_pad(v.x, v.y, p):
                     hit = {
                         "via_id": v.via_id,
                         "net": v.net,
@@ -677,15 +1007,14 @@ def _analyze_pcb_process(
                 height_mm = round(max(gys) - min(gys), 2)
                 outline_source = "gerber_copper_bbox_fallback"
 
-        gerber_widths_mm = [
-            seg.width_mm
-            for ld in fab_pkg.copper_layers.values()
-            for seg in ld.segments
-            if seg.width_mm > 0.0
-        ]
-        if gerber_widths_mm:
-            g_min_mil = round(min(gerber_widths_mm) * MM_TO_MIL, 2)
+        g_min_mil = _extract_gerber_min_trace_mil(fab_pkg)
+        if g_min_mil is not None:
             min_track_mil = g_min_mil if min_track_mil is None else min(min_track_mil, g_min_mil)
+
+        if pcb is None and not vip_signal_hits and not vip_thermal_hits:
+            g_vip_sig, g_vip_th = _detect_gerber_vippo(fab_pkg)
+            vip_signal_hits.extend(g_vip_sig)
+            vip_thermal_hits.extend(g_vip_th)
 
         for d in fab_pkg.drills:
             if d.diam_mm > 0.0:
@@ -773,7 +1102,8 @@ def _analyze_pcb_process(
             pcb_surcharge_min += surcharge_range[0]
             pcb_surcharge_max += surcharge_range[1]
 
-    # 1. Board Size <= 100 x 100 mm
+    # 1. Board Size <= 100 x 100 mm (with 6L <= 50 x 50 mm dual-region golden tier vs 50~100 mm domestic tier)
+    free_size_tier = "unmeasured"
     if width_mm is None or height_mm is None:
         _add_check(
             "FREE_SIZE_LIMIT",
@@ -784,20 +1114,62 @@ def _analyze_pcb_process(
             (0.0, 0.0),
             "补充 .eprj3 / .epro2 或 Gerber.zip(.GKO) 以核验 100×100mm 免费券门槛。",
         )
+    elif min(width_mm, height_mm) < FREE_BOARD_MIN_DIM_MM - 0.05:
+        free_size_tier = "under_10mm"
+        _add_check(
+            "FREE_SIZE_LIMIT",
+            "板框尺寸 (免费券 10~100mm)",
+            "FAIL",
+            f"{width_mm:.2f} × {height_mm:.2f} mm",
+            "10.0 ~ 100.0 mm",
+            (30.0, 80.0),
+            "单边小于 10mm 超出免费打样最小单片尺寸，建议加宽或加辅助工艺边至 >= 10mm。",
+            blocks_free_coupon=True,
+        )
     else:
         over_w = max(0.0, width_mm - FREE_BOARD_LIMIT_MM)
         over_h = max(0.0, height_mm - FREE_BOARD_LIMIT_MM)
         if width_mm <= FREE_BOARD_LIMIT_MM + 0.05 and height_mm <= FREE_BOARD_LIMIT_MM + 0.05:
-            _add_check(
-                "FREE_SIZE_LIMIT",
-                "板框尺寸 (免费券 <= 100×100mm)",
-                "PASS",
-                f"{width_mm:.2f} × {height_mm:.2f} mm",
-                "<= 100.0 × 100.0 mm",
-                (0.0, 0.0),
-                "满足嘉立创 10×10cm 免费打样尺寸上限。",
-            )
+            if eff_layers == 6:
+                within_50 = (
+                    width_mm <= SIX_LAYER_GLOBAL_PROMO_LIMIT_MM + 0.05
+                    and height_mm <= SIX_LAYER_GLOBAL_PROMO_LIMIT_MM + 0.05
+                )
+                if within_50:
+                    free_size_tier = "6l_le_50x50mm"
+                    _add_check(
+                        "FREE_SIZE_LIMIT",
+                        "板框尺寸 (6L <=50×50mm 双区黄金档 / <=100×100mm 国内免费券)",
+                        "PASS",
+                        f"{width_mm:.2f} × {height_mm:.2f} mm",
+                        "<= 50×50mm (双区) / <= 100×100mm (国内6L券)",
+                        (0.0, 0.0),
+                        "满足 <=50×50mm 6L 双区黄金档：国内享 6L 沉金盘中孔免费券 (5片¥0)，海外 JLCPCB 亦享 $2 沉金盘中孔特惠档。",
+                    )
+                else:
+                    free_size_tier = "6l_50_to_100mm"
+                    _add_check(
+                        "FREE_SIZE_LIMIT",
+                        "板框尺寸 (6L <=50×50mm 双区黄金档 / <=100×100mm 国内免费券)",
+                        "PASS",
+                        f"{width_mm:.2f} × {height_mm:.2f} mm",
+                        "<= 100×100mm (国内6L券) / <= 50×50mm (海外$2档)",
+                        (0.0, 0.0),
+                        "满足国内嘉立创 6L 免费沉金盘中孔券 (<=100×100mm, 仅绿油1.6mm/月限1张/需真6L复杂度与晒照审核)；已超出海外 JLCPCB 6L <=50×50mm $2 特惠档。",
+                    )
+            else:
+                free_size_tier = "le_100x100mm"
+                _add_check(
+                    "FREE_SIZE_LIMIT",
+                    "板框尺寸 (免费券 <= 100×100mm)",
+                    "PASS",
+                    f"{width_mm:.2f} × {height_mm:.2f} mm",
+                    "<= 100.0 × 100.0 mm",
+                    (0.0, 0.0),
+                    "满足嘉立创 10×10cm 免费打样尺寸上限。",
+                )
         else:
+            free_size_tier = "over_100x100mm"
             area_cm2 = (width_mm * height_mm) / 100.0
             if eff_layers <= 2:
                 base_lo, base_hi = max(25.0, round(area_cm2 * 0.25, 0)), max(60.0, round(area_cm2 * 0.55, 0))
@@ -856,7 +1228,12 @@ def _analyze_pcb_process(
             s_lo += 50.0
             s_hi += 150.0
             blocks = True
-        if mask_norm not in {"green", "matte_black"}:
+        if eff_layers == 6 and mask_norm != "green":
+            proc_issues.append(f"6层免费打样券仅支持绿油（当前 {mask_norm}，改绿油即可享免费券）")
+            s_lo += 30.0
+            s_hi += 80.0
+            blocks = True
+        elif mask_norm not in {"green", "matte_black"}:
             proc_issues.append(f"阻焊色 {mask_norm} 可能产生工艺加价/交期延长（推荐绿油/哑黑）")
             s_lo += 15.0
             s_hi += 40.0
@@ -924,24 +1301,33 @@ def _analyze_pcb_process(
 
     # 4. Via-in-Pad / VIPPO Rule (6L FREE vs 2L/4L PAID)
     if vip_signal_hits:
-        if eff_layers >= 6 and (width_mm is None or (width_mm <= FREE_BOARD_LIMIT_MM and (height_mm or 0.0) <= FREE_BOARD_LIMIT_MM)):
+        pad_counts: dict[str, int] = {}
+        for h in vip_signal_hits:
+            pad_counts[h["pad"]] = pad_counts.get(h["pad"], 0) + 1
+        sample_pads = ", ".join(
+            f"{p}×{cnt}" if cnt > 1 else p
+            for p, cnt in list(pad_counts.items())[:5]
+        )
+        if eff_layers >= 6 and (
+            width_mm is None
+            or (width_mm <= FREE_BOARD_LIMIT_MM + 0.05 and (height_mm or 0.0) <= FREE_BOARD_LIMIT_MM + 0.05)
+        ):
             _add_check(
                 "VIA_IN_PAD_RULE",
                 "盘中孔 / 盘上孔 (VIPPO 免费规则)",
                 "PASS",
-                f"检出 {len(vip_signal_hits)} 处信号焊盘盘中孔 ({eff_layers}L)",
+                f"检出 {len(vip_signal_hits)} 处贴片焊盘盘中孔 ({eff_layers}L)",
                 "6L+ 免费树脂塞孔+电镀填平; 2L/4L 需避开焊盘",
                 (0.0, 0.0),
                 "6层板享受嘉立创免费树脂塞孔盘中孔 (VIPPO)，无需额外付费。",
             )
         else:
-            sample_pads = ", ".join(h["pad"] for h in vip_signal_hits[:5])
             _add_check(
                 "VIA_IN_PAD_RULE",
                 "盘中孔 / 盘上孔 (VIPPO 免费规则)",
                 "FAIL",
-                f"{eff_layers}L 检出 {len(vip_signal_hits)} 处信号焊盘盘中孔 ({sample_pads})",
-                "2L/4L 禁止焊盘内打孔 (仅 6L+ 免费 VIPPO)",
+                f"{eff_layers}L 检出 {len(vip_signal_hits)} 处非散热贴片焊盘盘中孔 ({sample_pads})",
+                "2L/4L 禁止非 EPAD 焊盘内打孔 (仅 6L+ 免费 VIPPO)",
                 (150.0, 300.0),
                 f"{eff_layers}L 树脂塞孔盘中孔需加价 ¥150~300 且不可用免费券：建议将过孔拉出焊盘，或将 <=100×100mm 4L 升级为 6L 免费沉金盘中孔券。",
                 blocks_free_coupon=True,
@@ -951,8 +1337,8 @@ def _analyze_pcb_process(
             "VIA_IN_PAD_RULE",
             "盘中孔 / 盘上孔 (VIPPO 免费规则)",
             "WARN",
-            f"仅散热焊盘(EPAD)含 {len(vip_thermal_hits)} 颗过孔，信号焊盘 0 处",
-            "信号焊盘 0 盘中孔 (EPAD 过孔注意防漏锡)",
+            f"仅散热焊盘(EPAD)含 {len(vip_thermal_hits)} 颗过孔，其余贴片焊盘 0 处",
+            "非 EPAD 焊盘 0 盘中孔 (EPAD 过孔注意防漏锡)",
             (0.0, 0.0),
             "散热焊盘过孔不强制树脂塞孔，但建议背面盖油或减小钢网开窗防回流漏锡。",
         )
@@ -961,8 +1347,8 @@ def _analyze_pcb_process(
             "VIA_IN_PAD_RULE",
             "盘中孔 / 盘上孔 (VIPPO 免费规则)",
             "PASS",
-            "0 处信号焊盘盘中孔",
-            "2L/4L 无信号盘中孔; 6L+ 免费 VIPPO",
+            "0 处非散热贴片焊盘盘中孔",
+            "2L/4L 无非 EPAD 盘中孔; 6L+ 免费 VIPPO",
             (0.0, 0.0),
             "无付费盘中孔加价风险。",
         )
@@ -1094,12 +1480,16 @@ def _analyze_pcb_process(
         spec_hi += 300.0
         spec_blocks = True
     plated_slots = [s for s in slot_triggers if s.get("plated")]
-    micro_slots = [s for s in slot_triggers if float(s.get("min_width_mm") or 9.9) < 0.65]
-    if micro_slots:
-        spec_msgs.append(f"超窄槽孔 (<0.65mm, {len(micro_slots)} 处，加价 ¥30~80)")
+    micro_plated_slots = [s for s in plated_slots if float(s.get("min_width_mm") or 9.9) < 0.495]
+    micro_npth_slots = [
+        s for s in slot_triggers if (not s.get("plated")) and float(s.get("min_width_mm") or 9.9) < 0.795
+    ]
+    if micro_plated_slots or micro_npth_slots:
+        micro_cnt = len(micro_plated_slots) + len(micro_npth_slots)
+        spec_msgs.append(f"超窄槽孔 (金属化<0.50mm/非金属化<0.80mm, {micro_cnt} 处，加价 ¥30~80)")
         spec_lo += 30.0
         spec_hi += 80.0
-    elif len(plated_slots) > 4:
+    elif len(plated_slots) > 16:
         spec_msgs.append(f"金属化槽孔较多 ({len(plated_slots)} 处，注意核对槽孔加工费)")
         spec_lo += 15.0
         spec_hi += 45.0
@@ -1110,7 +1500,7 @@ def _analyze_pcb_process(
             "异形加价项 (槽孔 / 半孔 / 金手指)",
             "FAIL" if spec_blocks else "WARN",
             "；".join(spec_msgs),
-            "无半孔、无金手指、槽孔 >= 0.65mm",
+            "无半孔、无金手指、金属化槽孔 >= 0.50mm / 非金属化 >= 0.80mm",
             (spec_lo, spec_hi),
             "半孔与金手指会直接令免费打样券失效；若非模块必选，建议改为内缩排针或标准连接器。",
             blocks_free_coupon=spec_blocks,
@@ -1122,7 +1512,7 @@ def _analyze_pcb_process(
             "异形加价项 (槽孔 / 半孔 / 金手指)",
             "PASS",
             slot_info,
-            "无半孔、无金手指、槽孔 >= 0.65mm",
+            "无半孔、无金手指、金属化槽孔 >= 0.50mm / 非金属化 >= 0.80mm",
             (0.0, 0.0),
             "未触发半孔、金手指或超窄槽孔额外费用。",
         )
@@ -1135,7 +1525,10 @@ def _analyze_pcb_process(
     elif free_eligible:
         free_verdict = "PASS"
         if eff_layers == 6:
-            free_tier = "6L 沉金盘中孔免费券 (<=100×100mm, 5片 ¥0)"
+            if free_size_tier == "6l_le_50x50mm":
+                free_tier = "6L 沉金盘中孔免费券 (<=50×50mm 双区黄金档: 国内5片¥0 / 海外$2特惠)"
+            else:
+                free_tier = "6L 国内沉金盘中孔免费券 (<=100×100mm 5片¥0; 超海外50×50mm $2特惠档)"
         elif eff_layers == 4:
             free_tier = "4L 免费打样券 (<=100×100mm, 5片 ¥0)"
         else:
@@ -1178,6 +1571,7 @@ def _analyze_pcb_process(
         "free_coupon_eligible": free_eligible,
         "free_coupon_verdict": free_verdict,
         "free_coupon_tier": free_tier,
+        "free_coupon_size_tier": free_size_tier,
         "free_coupon_blockers": free_coupon_blockers,
         "estimated_pcb_fab_cny_range": [pcb_est_min, pcb_est_max],
         "checks": checks,
@@ -1191,16 +1585,31 @@ def _extract_bom_and_sides(
     cpl_rows: list[dict[str, Any]] | None,
     *,
     extended_fee_cny: float = DEFAULT_EXTENDED_FEE_CNY,
+    layer_count: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build SMT Basic/Extended/Hand-Solder classification, swap hints, defragmentation & side analysis."""
     basic_map, by_kind_pkg = _load_merged_basic_catalog()
 
-    # Build per-designator physical side & TH/SMD map from PCB and/or CPL
+    # Build per-designator physical side, TH/SMD & optional CPL footprint map
     ref_side: dict[str, int] = {}
     ref_is_tht: dict[str, bool] = {}
+    ref_cpl_fp: dict[str, str] = {}
+    ref_cpl_is_smd: dict[str, bool] = {}
+    excluded_dnp = 0
+    excluded_mech = 0
+
     if pcb is not None:
         for des, comp in pcb.components.items():
-            if _IGNORED_MECH_RE.match(des) or not comp.add_into_bom:
+            if not comp.add_into_bom or _is_dnp_entry(value=comp.value, mpn=comp.mpn):
+                continue
+            if _is_non_bom_mechanical(
+                des,
+                footprint=comp.footprint_name,
+                mpn=comp.mpn,
+                value=comp.value,
+                pad_count=len(comp.pads),
+                lcsc=comp.lcsc,
+            ):
                 continue
             ref_side[des] = int(comp.layer_id)
             if comp.pads:
@@ -1210,8 +1619,13 @@ def _extract_bom_and_sides(
     if cpl_rows:
         for row in cpl_rows:
             des = str(row.get("designator") or "").strip()
-            if des and not _IGNORED_MECH_RE.match(des):
+            fp_c = str(row.get("footprint") or "").strip()
+            if des and not _is_non_bom_mechanical(des, footprint=fp_c):
                 ref_side[des] = int(row.get("layer_id") or 1)
+                if fp_c:
+                    ref_cpl_fp[des] = fp_c
+                if row.get("is_smd") is not None:
+                    ref_cpl_is_smd[des] = bool(row["is_smd"])
 
     # Collect raw BOM rows from explicit BOM.csv -> enet -> pcb.components
     raw_items: list[dict[str, Any]] = []
@@ -1219,40 +1633,83 @@ def _extract_bom_and_sides(
     if bom_rows is not None:
         bom_source = "bom_csv"
         for r in bom_rows:
+            mpn = str(r.get("mpn") or "").strip()
+            val_raw = str(r.get("value") or "").strip()
+            fp = str(r.get("footprint") or "").strip()
+            lcsc = str(r.get("lcsc") or "").strip().upper()
+            if _is_dnp_entry(value=val_raw, mpn=mpn):
+                excluded_dnp += max(1, int(r.get("qty") or len(r.get("designators") or []) or 1))
+                continue
+            raw_des = [str(x).strip() for x in (r.get("designators") or []) if str(x).strip()]
+            kept_des = [
+                x for x in raw_des
+                if not _is_non_bom_mechanical(x, footprint=fp, mpn=mpn, value=val_raw, lcsc=lcsc)
+            ]
+            if raw_des and not kept_des:
+                excluded_mech += len(raw_des)
+                continue
+            if not raw_des and _is_non_bom_mechanical("", footprint=fp, mpn=mpn, value=val_raw, lcsc=lcsc):
+                excluded_mech += max(1, int(r.get("qty") or 1))
+                continue
+            excluded_mech += max(0, len(raw_des) - len(kept_des))
+            eff_qty = len(kept_des) if (raw_des and len(kept_des) < len(raw_des)) else int(r.get("qty") or len(kept_des) or 1)
             raw_items.append(
                 {
-                    "designators": list(r.get("designators") or []),
-                    "qty": int(r.get("qty") or len(r.get("designators") or []) or 1),
-                    "lcsc": str(r.get("lcsc") or "").strip().upper(),
-                    "mpn": str(r.get("mpn") or "").strip(),
-                    "value": str(r.get("value") or "").strip(),
-                    "footprint": str(r.get("footprint") or "").strip(),
+                    "designators": kept_des,
+                    "qty": max(1, eff_qty),
+                    "lcsc": lcsc,
+                    "mpn": mpn,
+                    "value": _clean_placeholder_value(val_raw, mpn),
+                    "footprint": fp,
                 }
             )
     elif enet is not None and (enet.get("components") or {}):
         bom_source = "enet"
         for _cid, comp in (enet.get("components") or {}).items():
             props = comp.get("props") or {}
-            add_bom = str(props.get("Add into BOM") or "yes").strip().lower()
-            if add_bom in {"no", "false", "0"}:
-                continue
             des = str(props.get("Designator") or "").strip()
-            if not des or _IGNORED_MECH_RE.match(des):
+            fp = str(props.get("FootprintName") or "").strip()
+            mpn = str(props.get("Manufacturer Part") or "").strip()
+            val_raw = str(props.get("Value") or "").strip()
+            comment = str(props.get("Comment") or "").strip()
+            lcsc = str(props.get("Supplier Part") or "").strip().upper()
+            if not des or _is_non_bom_mechanical(des, footprint=fp, mpn=mpn, value=val_raw, lcsc=lcsc):
+                excluded_mech += 1
+                continue
+            if _is_dnp_entry(
+                dnp_flag=str(props.get("DNP") or props.get("Do Not Populate") or ""),
+                fitted_flag=str(props.get("Add into BOM") or "yes"),
+                value=val_raw,
+                comment=comment,
+                mpn=mpn,
+            ):
+                excluded_dnp += 1
                 continue
             raw_items.append(
                 {
                     "designators": [des],
                     "qty": 1,
-                    "lcsc": str(props.get("Supplier Part") or "").strip().upper(),
-                    "mpn": str(props.get("Manufacturer Part") or "").strip(),
-                    "value": str(props.get("Value") or "").strip(),
-                    "footprint": str(props.get("FootprintName") or "").strip(),
+                    "lcsc": lcsc,
+                    "mpn": mpn,
+                    "value": _clean_placeholder_value(val_raw, mpn),
+                    "footprint": fp,
                 }
             )
     elif pcb is not None:
         bom_source = "pcb"
         for des, comp in sorted(pcb.components.items()):
-            if not comp.add_into_bom or _IGNORED_MECH_RE.match(des):
+            if _is_non_bom_mechanical(
+                des,
+                footprint=comp.footprint_name,
+                mpn=comp.mpn,
+                value=comp.value,
+                pad_count=len(comp.pads),
+                lcsc=comp.lcsc,
+            ):
+                excluded_mech += 1
+                continue
+            if not comp.add_into_bom or _is_dnp_entry(value=comp.value, mpn=comp.mpn):
+                excluded_dnp += 1
                 continue
             raw_items.append(
                 {
@@ -1260,7 +1717,7 @@ def _extract_bom_and_sides(
                     "qty": 1,
                     "lcsc": (comp.lcsc or "").strip().upper(),
                     "mpn": (comp.mpn or "").strip(),
-                    "value": (comp.value or "").strip(),
+                    "value": _clean_placeholder_value(comp.value or "", comp.mpn or ""),
                     "footprint": (comp.footprint_name or "").strip(),
                 }
             )
@@ -1272,16 +1729,22 @@ def _extract_bom_and_sides(
         mpn = item["mpn"]
         val = item["value"]
         fp = item["footprint"]
-        if pcb is not None and not fp and item["designators"]:
-            c0 = pcb.components.get(item["designators"][0])
-            if c0:
-                fp = c0.footprint_name
-                if not lcsc:
-                    lcsc = (c0.lcsc or "").strip().upper()
-                if not val:
-                    val = c0.value
-                if not mpn:
-                    mpn = c0.mpn
+        if not fp and item["designators"]:
+            if pcb is not None:
+                c0 = pcb.components.get(item["designators"][0])
+                if c0:
+                    fp = c0.footprint_name
+                    if not lcsc:
+                        lcsc = (c0.lcsc or "").strip().upper()
+                    if not val:
+                        val = _clean_placeholder_value(c0.value or "", c0.mpn or "")
+                    if not mpn:
+                        mpn = c0.mpn
+            if not fp:
+                for d0 in item["designators"]:
+                    if d0 in ref_cpl_fp:
+                        fp = ref_cpl_fp[d0]
+                        break
         gkey = lcsc if lcsc else f"NOLCSC:{mpn}|{val}|{fp}"
         ent = grouped.setdefault(
             gkey,
@@ -1295,6 +1758,12 @@ def _extract_bom_and_sides(
                 "designators": [],
             },
         )
+        if not ent["footprint"] and fp:
+            ent["footprint"] = fp
+        if not ent["value"] and val:
+            ent["value"] = val
+        if not ent["mpn"] and mpn:
+            ent["mpn"] = mpn
         ent["qty"] += item["qty"]
         ent["designators"].extend(item["designators"])
 
@@ -1316,13 +1785,27 @@ def _extract_bom_and_sides(
         pkg = _normalize_pkg(fp)
         hint_str = f"{fp} {grp['mpn']} {grp['value']}"
 
-        # Determine THT / hand-solder vs Special SMT
+        # Determine THT / hand-solder vs Special SMT:
+        # 1) Authoritative PCB pad geometry wins whenever available;
+        # 2) Else explicit SMD markers in footprint/MPN override hybrid-connector CPL `SMD=No`
+        #    (e.g. USB-C `USB-C_SMD-TYPE-C-31-M-12_1` has 12 SMD pins + 4 TH shield legs, exported `SMD=No` by EasyEDA Pro);
+        # 3) Else CPL `SMD` flag wins when available;
+        # 4) Else fallback to THT footprint regex (never guessing THT on footprint-less `J*` rows).
         pcb_tht_votes = [ref_is_tht[d] for d in des_list if d in ref_is_tht]
-        is_tht = (
-            (bool(pcb_tht_votes) and all(pcb_tht_votes))
-            or bool(_THT_FOOTPRINT_RE.search(hint_str))
-            or (ref0.upper().startswith(("J", "CN", "TB", "RLY")) and not any(k in fp.upper() for k in ("SMD", "SMT", "TYPE-C", "USB", "FPC", "FFC")))
-        )
+        cpl_smd_votes = [ref_cpl_is_smd[d] for d in des_list if d in ref_cpl_is_smd]
+        explicit_smd = bool(_EXPLICIT_SMD_RE.search(hint_str))
+        if pcb_tht_votes:
+            is_tht = all(pcb_tht_votes)
+        elif explicit_smd:
+            is_tht = False
+        elif cpl_smd_votes:
+            is_tht = all(not v for v in cpl_smd_votes)
+        else:
+            is_tht = bool(_THT_FOOTPRINT_RE.search(hint_str)) or (
+                bool(fp)
+                and ref0.upper().startswith(("J", "CN", "TB", "RLY"))
+                and not any(k in fp.upper() for k in ("SMD", "SMT", "TYPE-C", "USB", "FPC", "FFC"))
+            )
         is_special_smt = (not is_tht) and bool(_SPECIAL_SMT_RE.search(hint_str))
 
         if is_tht:
@@ -1359,7 +1842,7 @@ def _extract_bom_and_sides(
                     "qty": grp["qty"],
                     "lcsc": lcsc or "-",
                     "footprint": fp or pkg,
-                    "note": "含 0201/BGA/超细间距封装，需走标准型 SMT 或增加 X-Ray 检测费。",
+                    "note": "含 0201/BGA/LGA/超细间距封装，需走标准型 SMT 或增加 X-Ray 检测费。",
                 }
             )
 
@@ -1368,11 +1851,21 @@ def _extract_bom_and_sides(
         if kind in {"R", "C"}:
             parsed_val = parse_eng_value(grp["value"] or grp["mpn"], expected_kind=kind)
 
+        # Guard against recommending an X7R/X5R Basic cap for a precision C0G/NP0 cap
+        needs_c0g = (kind == "C") and _is_c0g_dielectric(f"{grp['value']} {grp['mpn']}")
+        cap_voltage_v: float | None = None
+        if kind == "C":
+            cap_voltage_v = _extract_cap_voltage_v(
+                f"{grp['value']} {grp['mpn']} {(basic_map.get(lcsc) or {}).get('label', '')}"
+            )
+
         # Deterministic 1:1 Basic Library swap candidate
         swap_cand: dict[str, Any] | None = None
         if tier in {"extended", "missing_lcsc"}:
             if kind in {"R", "C"} and pkg and parsed_val is not None:
                 for b_code, b_val, b_lbl in by_kind_pkg.get((kind, pkg), ()):
+                    if needs_c0g and not _is_c0g_dielectric(b_lbl):
+                        continue
                     if (b_val == 0.0 and parsed_val == 0.0) or (
                         b_val > 0.0 and parsed_val > 0.0 and abs(parsed_val - b_val) / b_val <= 0.005
                     ):
@@ -1426,56 +1919,116 @@ def _extract_bom_and_sides(
 
         # Register passives into defragmentation buckets by exact normalized engineering value
         if kind in {"R", "C"} and parsed_val is not None and not is_tht:
+            line_obj["_cap_v"] = cap_voltage_v
+            line_obj["_c0g"] = needs_c0g
             val_bucket = f"{parsed_val:.3e}"
             defrag_buckets.setdefault((kind, val_bucket), []).append(line_obj)
 
     # BOM Defragmentation analysis (same value across multiple LCSC codes or multiple packages)
+    # Safeguard: never merge incompatible explicit capacitor voltage tiers (e.g. 50V 1206 -> 10V 0603)
+    # or precision C0G/NP0 dielectric into X5R/X7R.
     defragmentations: list[dict[str, Any]] = []
-    for (kind, _vb), items in sorted(defrag_buckets.items()):
-        if len(items) < 2:
+    for (kind, _vb), raw_bucket_items in sorted(defrag_buckets.items()):
+        if len(raw_bucket_items) < 2:
             continue
-        pkgs = sorted({it["package"] or it["footprint"] or "UNKNOWN" for it in items})
-        # Pick best target SKU to unify into: Basic first, then highest qty
-        ranked = sorted(items, key=lambda x: (0 if x["tier"] == "basic" else 1, -x["qty"], x["lcsc"]))
-        target = ranked[0]
-        redundant = ranked[1:]
-        redundant_extended = [r for r in redundant if r["tier"] == "extended"]
-        frag_kind = "MULTI_PKG_SAME_VALUE" if len(pkgs) > 1 else "DUPLICATE_SKU_SAME_PKG"
-        savings = round(len(redundant_extended) * extended_fee_cny, 2)
-        defragmentations.append(
-            {
-                "kind": frag_kind,
-                "component_kind": kind,
-                "value": target["value"] or target["mpn"],
-                "packages_found": pkgs,
-                "sku_count": len(items),
-                "recommended_target": {
-                    "lcsc": target["lcsc"] or "(待选基础库)",
-                    "package": target["package"] or target["footprint"],
-                    "tier": target["tier"],
-                    "qty": target["qty"],
-                },
-                "redundant_skus": [
-                    {
-                        "sku_key": r["sku_key"],
-                        "lcsc": r["lcsc"] or "(缺失)",
-                        "package": r["package"] or r["footprint"],
-                        "tier": r["tier"],
-                        "designators": r["designators"],
-                    }
-                    for r in redundant
-                ],
-                "eliminates_extended_skus": len(redundant_extended),
-                "saves_cny": savings,
-                "advice": (
-                    f"同阻容值 {target['value'] or target['mpn']} 拆成了 {len(items)} 种物料"
-                    f"（封装 {', '.join(pkgs)}），统一合并至 {target['lcsc'] or target['package']} "
-                    f"可减少 {len(items) - 1} 盘物料并立省换料费 ¥{savings:.0f}。"
-                ),
-            }
-        )
+        sub_groups: list[list[dict[str, Any]]]
+        if kind == "C":
+            # Split explicitly tagged C0G vs non-C0G first, then split incompatible high-voltage (>=25V) vs low-voltage (<=16V)
+            diel_groups: dict[str, list[dict[str, Any]]] = {}
+            for it in raw_bucket_items:
+                dkey = "C0G" if it.get("_c0g") else "MLCC"
+                diel_groups.setdefault(dkey, []).append(it)
+            sub_groups = []
+            for d_items in diel_groups.values():
+                known_vs = [float(it["_cap_v"]) for it in d_items if it.get("_cap_v") is not None]
+                if len(known_vs) >= 2 and (max(known_vs) / max(1.0, min(known_vs))) >= 2.0:
+                    tier_buckets: dict[str, list[dict[str, Any]]] = {}
+                    for it in d_items:
+                        cv = it.get("_cap_v")
+                        if cv is None:
+                            tkey = "LV"
+                        elif float(cv) >= 200.0:
+                            tkey = "ISO_HV"
+                        elif float(cv) >= 50.0:
+                            tkey = "HV50"
+                        elif float(cv) >= 25.0:
+                            tkey = "MV25"
+                        else:
+                            tkey = "LV"
+                        tier_buckets.setdefault(tkey, []).append(it)
+                    for bucket in tier_buckets.values():
+                        if len(bucket) >= 2:
+                            sub_groups.append(bucket)
+                else:
+                    sub_groups.append(d_items)
+        else:
+            sub_groups = [raw_bucket_items]
 
-    # Assembly side analysis (Single-sided vs Double-sided SMT)
+        for items in sub_groups:
+            if len(items) < 2:
+                continue
+            pkgs = sorted({it["package"] or it["footprint"] or "UNKNOWN" for it in items})
+            # Pick best target SKU to unify into: Basic first, higher voltage safety for caps, then highest qty
+            ranked = sorted(
+                items,
+                key=lambda x: (
+                    0 if x["tier"] == "basic" else 1,
+                    -(float(x.get("_cap_v") or 0.0)) if kind == "C" else 0.0,
+                    -x["qty"],
+                    x["lcsc"],
+                ),
+            )
+            target = ranked[0]
+            redundant = ranked[1:]
+            redundant_extended = [r for r in redundant if r["tier"] == "extended"]
+            frag_kind = "MULTI_PKG_SAME_VALUE" if len(pkgs) > 1 else "DUPLICATE_SKU_SAME_PKG"
+            savings = round(len(redundant_extended) * extended_fee_cny, 2)
+            has_0201_upsize = "0201" in pkgs and (target["package"] or "") != "0201"
+            upsize_note = "（注意：含 0201 封装放大迁移，需确认高密区布板空间）" if has_0201_upsize else ""
+            fee_note = (
+                f"可减少 {len(items) - 1} 盘物料并立省换料费 ¥{savings:.0f}。"
+                if savings > 0
+                else f"均为基础库（不产生额外换料费），合并后可减少 {len(items) - 1} 盘物料简化采购与备料。"
+            )
+            defragmentations.append(
+                {
+                    "kind": frag_kind,
+                    "component_kind": kind,
+                    "value": target["value"] or target["mpn"],
+                    "packages_found": pkgs,
+                    "sku_count": len(items),
+                    "recommended_target": {
+                        "lcsc": target["lcsc"] or "(待选基础库)",
+                        "package": target["package"] or target["footprint"],
+                        "tier": target["tier"],
+                        "qty": target["qty"],
+                    },
+                    "redundant_skus": [
+                        {
+                            "sku_key": r["sku_key"],
+                            "lcsc": r["lcsc"] or "(缺失)",
+                            "package": r["package"] or r["footprint"],
+                            "tier": r["tier"],
+                            "designators": r["designators"],
+                        }
+                        for r in redundant
+                    ],
+                    "eliminates_extended_skus": len(redundant_extended),
+                    "saves_cny": savings,
+                    "advice": (
+                        f"同阻容值 {target['value'] or target['mpn']} 拆成了 {len(items)} 种物料"
+                        f"（封装 {', '.join(pkgs)}），统一合并至 {target['lcsc'] or target['package']} "
+                        f"{fee_note}{upsize_note}"
+                    ),
+                }
+            )
+
+    # Strip internal scratch keys from emitted BOM lines
+    for ln in bom_lines:
+        ln.pop("_cap_v", None)
+        ln.pop("_c0g", None)
+
+    # Assembly side analysis (Single-sided vs Double-sided SMT, respecting 6L / 0201 / BGA / LGA Standard SMT floor)
     top_smt_refs: list[str] = []
     bot_smt_refs: list[str] = []
     top_skus: set[str] = set()
@@ -1492,42 +2045,76 @@ def _extract_bom_and_sides(
                 bot_smt_refs.append(des)
                 bot_skus.add(ln["sku_key"])
 
+    eff_layers = layer_count if layer_count is not None else 2
+    std_reasons: list[str] = []
+    if eff_layers >= 6:
+        std_reasons.append(f"{eff_layers}层板")
+    if special_smt_items:
+        std_reasons.append("0201/BGA/LGA 精密封装")
+    requires_standard_smt = bool(std_reasons)
+
     if top_smt_refs and bot_smt_refs:
         smt_sides = "double_sided"
         minority_side = "Bottom" if len(bot_smt_refs) <= len(top_smt_refs) else "Top"
         minority_refs = sorted(bot_smt_refs if minority_side == "Bottom" else top_smt_refs)
-        smt_base_range = [150.0, 260.0]
-        double_side_extra = [100.0, 180.0]
-        side_advice = (
-            f"检测到双面贴片（Top {len(top_smt_refs)} 颗 / Bottom {len(bot_smt_refs)} 颗），"
-            f"将被迫升级标准型 SMT 并增加双面钢网与换面费约 ¥100~180；"
-            f"将 {minority_side} 面的 {len(minority_refs)} 颗器件（{', '.join(minority_refs[:8])}）"
-            "迁回主面即可降级为单面经济型 SMT。"
-        )
+        smt_process_tier = "standard_double_sided"
+        if requires_standard_smt:
+            smt_base_range = [170.0, 280.0]
+            double_side_extra = [60.0, 100.0]
+            reason_txt = "与".join(std_reasons)
+            side_advice = (
+                f"检测到双面贴片（Top {len(top_smt_refs)} 颗 / Bottom {len(bot_smt_refs)} 颗），"
+                f"因含{reason_txt}无论单双面均需走标准型 SMT；将 {minority_side} 面的 {len(minority_refs)} 颗器件"
+                f"（{', '.join(minority_refs[:8])}）迁回主面可省去第二张钢网与二次回流换面费约 ¥60~100。"
+            )
+        else:
+            smt_base_range = [150.0, 260.0]
+            double_side_extra = [100.0, 180.0]
+            side_advice = (
+                f"检测到双面贴片（Top {len(top_smt_refs)} 颗 / Bottom {len(bot_smt_refs)} 颗），"
+                f"将被迫升级标准型 SMT 并增加双面钢网与换面费约 ¥100~180；"
+                f"将 {minority_side} 面的 {len(minority_refs)} 颗器件（{', '.join(minority_refs[:8])}）"
+                "迁回主面即可降级为单面经济型 SMT。"
+            )
     elif top_smt_refs:
         smt_sides = "single_sided_top"
         minority_side = None
         minority_refs = []
-        smt_base_range = [50.0, 80.0]
         double_side_extra = [0.0, 0.0]
-        side_advice = f"单面 Top 贴片（{len(top_smt_refs)} 颗 SMT），支持嘉立创经济型单面 SMT 低成本贴装。"
+        if requires_standard_smt:
+            smt_process_tier = "standard_single_sided"
+            smt_base_range = [110.0, 180.0]
+            side_advice = f"单面 Top 贴片（{len(top_smt_refs)} 颗 SMT），因含{'与'.join(std_reasons)}需走标准型单面 SMT。"
+        else:
+            smt_process_tier = "economic_single_sided"
+            smt_base_range = [50.0, 80.0]
+            side_advice = f"单面 Top 贴片（{len(top_smt_refs)} 颗 SMT），支持嘉立创经济型单面 SMT 低成本贴装。"
     elif bot_smt_refs:
         smt_sides = "single_sided_bottom"
         minority_side = None
         minority_refs = []
-        smt_base_range = [50.0, 80.0]
         double_side_extra = [0.0, 0.0]
-        side_advice = f"单面 Bottom 贴片（{len(bot_smt_refs)} 颗 SMT），支持嘉立创经济型单面 SMT 低成本贴装。"
+        if requires_standard_smt:
+            smt_process_tier = "standard_single_sided"
+            smt_base_range = [110.0, 180.0]
+            side_advice = f"单面 Bottom 贴片（{len(bot_smt_refs)} 颗 SMT），因含{'与'.join(std_reasons)}需走标准型单面 SMT。"
+        else:
+            smt_process_tier = "economic_single_sided"
+            smt_base_range = [50.0, 80.0]
+            side_advice = f"单面 Bottom 贴片（{len(bot_smt_refs)} 颗 SMT），支持嘉立创经济型单面 SMT 低成本贴装。"
     else:
         smt_sides = "unknown"
         minority_side = None
         minority_refs = []
-        smt_base_range = [50.0, 80.0] if bom_lines else [0.0, 0.0]
         double_side_extra = [0.0, 0.0]
-        side_advice = "未提供 PCB/CPL 坐标面信息，暂按单面经济型 SMT 估算；补充 CPL.csv 或 .eprj3 可核验双面贴片。"
-
-    if special_smt_items and smt_sides != "double_sided":
-        smt_base_range = [max(smt_base_range[0], 110.0), max(smt_base_range[1], 180.0)]
+        if requires_standard_smt and bom_lines:
+            smt_process_tier = "standard_single_sided"
+            smt_base_range = [110.0, 180.0]
+            side_advice = f"未提供 PCB/CPL 坐标面信息，因含{'与'.join(std_reasons)}暂按单面标准型 SMT 估算。"
+        else:
+            smt_process_tier = "economic_single_sided" if bom_lines else "none"
+            smt_base_range = [50.0, 80.0] if bom_lines else [0.0, 0.0]
+            side_advice = "未提供 PCB/CPL 坐标面信息，暂按单面经济型 SMT 估算；补充 CPL.csv 或 .eprj3 可核验双面贴片。"
 
     extended_fee_total = round(counts["extended"] * extended_fee_cny, 2)
 
@@ -1541,6 +2128,8 @@ def _extract_bom_and_sides(
         "hand_solder_lines": counts["hand_solder"],
         "missing_lcsc_lines": counts["missing_lcsc"],
         "special_smt_lines": len(special_smt_items),
+        "excluded_dnp_count": excluded_dnp,
+        "excluded_mechanical_count": excluded_mech,
         "estimated_extended_feeder_fee_cny": extended_fee_total,
         "basic_swap_candidates": basic_swaps,
         "bom_defragmentations": defragmentations,
@@ -1550,6 +2139,8 @@ def _extract_bom_and_sides(
     }
     assembly_block = {
         "smt_sides": smt_sides,
+        "smt_process_tier": smt_process_tier,
+        "requires_standard_smt": requires_standard_smt,
         "is_double_sided": smt_sides == "double_sided",
         "top_smt_count": len(top_smt_refs),
         "bottom_smt_count": len(bot_smt_refs),
@@ -1597,12 +2188,13 @@ def _build_savings_plan_and_totals(
     # 2. Double-sided -> Single-sided SMT consolidation (P0)
     if asm_info["is_double_sided"]:
         d_lo, d_hi = asm_info["double_sided_extra_cny_range"]
+        target_smt_lbl = "单面标准型 SMT（省二面钢网/回流）" if asm_info.get("requires_standard_smt") else "单面经济型 SMT"
         actions.append(
             {
                 "id": "SMT_SINGLE_SIDE",
                 "priority": "P0",
                 "category": "smt_single_side",
-                "title": f"双面贴片收敛为单面经济型 SMT（迁移 {asm_info['minority_side']} 面 {len(asm_info['minority_side_refs'])} 颗）",
+                "title": f"双面贴片收敛为{target_smt_lbl}（迁移 {asm_info['minority_side']} 面 {len(asm_info['minority_side_refs'])} 颗）",
                 "affected_items": asm_info["minority_side_refs"][:12],
                 "estimated_saving_cny_min": d_lo,
                 "estimated_saving_cny_max": d_hi,
@@ -1746,6 +2338,7 @@ def audit_fab_cost_from_parsed(
         bom_rows=bom_rows,
         cpl_rows=cpl_rows,
         extended_fee_cny=extended_fee_cny,
+        layer_count=pcb_info["layer_count"],
     )
     actions, totals = _build_savings_plan_and_totals(pcb_info, smt_info, asm_info, qty=qty)
 
@@ -1842,10 +2435,12 @@ def audit_fab_cost(
         docs = load_project_docs(p)
         try:
             pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-            title = pcb.title or p.stem
+            raw_title = (pcb.title or "").strip()
+            fallback_name = p.stem if p.is_file() else p.name
+            title = fallback_name if (not raw_title or raw_title.lower() in _GENERIC_PCB_TITLES) else raw_title
         except Exception:
             pcb = None
-            title = p.stem
+            title = p.stem if p.is_file() else p.name
         try:
             enet = extract_enet_from_project(p)
         except Exception:
@@ -1873,7 +2468,7 @@ def audit_fab_cost(
     if eff_cpl is not None:
         cp = Path(eff_cpl)
         sources.append(f"cpl:{cp.name}")
-        cpl_rows = parse_cpl_text(_decode_text_bytes(cp.read_bytes()))
+        cpl_rows = _parse_rich_cpl_csv(cp)
         if title == "Board":
             title = cp.stem
 
