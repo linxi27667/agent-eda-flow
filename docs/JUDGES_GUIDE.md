@@ -1,4 +1,4 @@
-# 评委 3 分钟一键验收指南（AgentEDA-Flow `v4.0.0` · Wave 7.8）
+# 评委 3 分钟一键验收指南（AgentEDA-Flow `v4.0.0`）
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛` ｜ **赛道**：工具生态赛道（插件 / CLI / SDK / MCP） ｜ **协议**：MIT 开源  
 > **一句话定位**：物理移除 `70,820` 行黑盒自动求解器，以 **「真眼（47 MCP + `.eext v4.0.0` 伴生扩展 + WebGPU 3D）· 真尺（19 模式确定性 CAD 尺子）· 铁闸（`G_SCH1..19` / `P1..P26` / 实铜 LVS / 原生 `0-DRC`）」** 让 AI 在嘉立创 EDA 专业版中自主画出 6 层 254 器件 0-DRC 复杂板。
@@ -24,6 +24,13 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 # Step 4: 验证 47 个 MCP 工具 OpenAI/Anthropic/Gemini 三端 Schema 与无黑盒任务卡
 uv run python evals/multi_model_bench.py --mode validate-schemas
 uv run python evals/multi_model_bench.py --mode deterministic-mcp
+
+# Step 5: 10 秒实测嘉立创免费打样券红线 + SMT 基础库换料省钱对比（生成零 CDN HTML 报告）
+uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
+uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board  --html out/case2_fixed_cost.html
+
+# Step 6 (可选): 30 秒检测本机环境并预览 5 大 AI 客户端 MCP 配置（默认 dry-run，--apply 自动 .bak 备份合并）
+uv run agent-eda init-mcp --client all
 ```
 
 ### 预期 JSON 核心断言（`out/competition_demo/competition_cases_summary.json`）
@@ -37,11 +44,18 @@ uv run python evals/multi_model_bench.py --mode deterministic-mcp
 | **Case 3** · `case3-industrial-io-spice-handoff` | 局部 RC `.cir` SPICE 网表 + 红绿改版 PR Diff + C11 固件交接 | `spice_elements == 3`、`diff_added_components == ["R3"]`、`diff_added_tracks == 5`、`handoff_mcu == "STM32F407ZET6"`（`board_pins.h` 通过 `gcc -std=c11 -Werror`） |
 | **Case 4** · `case4-4layer-industrial-signoff` | 六重 RF/3W/微孔/浮铜/丝印签核 + `ground-stitch` 缝合地孔 + 显式丝印修正 | `before_errors == 9`、`stitch_vias_added == 60`、`silk_issues_after_remediation == 0`、`after_passed == true` |
 
+### Step 5 实测省钱对比断言（`agent-eda fab-cost` · 10 秒可复现）
+
+| 对比样板 | 免费打样券裁决 | 检出核心红线 & SMT 换料 | 5 片整单估算（单片） |
+| :--- | :---: | :--- | :--- |
+| **`case2 / faulty_board`**（埋坑版） | **`FAIL`** | 4L 检出 2 处信号焊盘盘中孔（`R2.2`, `C1.2`，`+¥150~¥300`）+ 最小钻孔 `0.203mm < 0.30mm`（`+¥40~¥120`）+ `4` 种扩展料可 1:1 换基础库省 **`¥60`**（基础 `3` / 扩展 `6` `¥90`）+ `2` 种插件改自焊省 `¥25~¥54` | **`¥355~¥644` → 优化后 `¥80~¥110`**<br>（单片 `¥71.0~¥128.8 → ¥16.0~¥22.0`，立省 **`¥275~¥534`**） |
+| **`case2 / fixed_board`**（达标版） | **`PASS`（4L 免费券 5 片 `¥0`）** | 信号盘中孔 `0` 处（仅 EPAD 散热孔 `1` 颗不加价）+ 最小钻孔 `0.307mm >= 0.30mm` + 基础库 `6` 种 / 扩展库 `3` 种（`¥45`，`0` 冗余替代） | **`¥120~¥179`**（裸板 **`¥0`**；2 种插件自焊可再降至 **`¥95~¥125`**） |
+
 > **三态裁决诚信约定**：所有验证入口统一返回 `PASS (0) / FAIL (1) / UNMEASURED (2)` 与输入文件哈希证据链。未安装可选 `geometry`（Shapely）或缺少原生制造包时返回 `2`，**绝不输出假绿灯**。
 
 ---
 
-## 2. 立项目标验收表 & 双平台 735 项 CI 绿灯直链
+## 2. 立项目标验收表 & 双平台 748 项绿灯直链
 
 - **立项目标逐项验收表（G1–G12 全对照）**：[`ACCEPTANCE.md`](../ACCEPTANCE.md)
 - **GitHub Actions 双平台 CI（Ubuntu + Windows 全绿）**：[Actions Workflow (`ci.yml`)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
@@ -49,11 +63,11 @@ uv run python evals/multi_model_bench.py --mode deterministic-mcp
 
 | 质量门禁项 | 实测结果 | 本地复现命令 |
 | :--- | :--- | :--- |
-| **双平台全量单测 & 集成测** | **`735 passed, 7 skipped, 0 failed`**（CI `52969559788`） | `uv run pytest -q` |
-| **代码静态检查** | **`All checks passed!`**（0 警告） | `uv run ruff check src tests evals scripts` |
+| **双平台全量单测 & 集成测** | **`748 passed, 2 skipped, 0 failed`**（`750` 总用例） | `uv run pytest -q` |
+| **代码静态检查** | **`All checks passed!`**（0 警告） | `uv run ruff check src tests evals scripts packaging/pyinstaller_entry.py` |
 | **内置官方 `easyeda-eprj3`** | `smoke.js` **`153/153`** · `dfm.js` **`90/90`**（0 外部运行依赖） | `(cd vendor/easyeda-eprj3 && npm test)` |
 | **47 MCP 三端 Schema & 任务卡** | OpenAI / Anthropic / Gemini **`47/47/47`** · **`6/6 PASS`** | `uv run python evals/multi_model_bench.py --mode validate-schemas` |
-| **伴生扩展前端零 AI 腔门禁** | **`PASS`**（零 CDN / 离线严格模式） | `node scripts/check-ui-slop.cjs --offline-strict extension/iframe` |
+| **Pages 展台 & 伴生扩展防 AI 腔门禁** | **`PASS`（0 违规 · 零 CDN 严格模式）** | `node scripts/check-ui-slop.cjs --offline-strict docs extension/iframe` |
 
 ---
 

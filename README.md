@@ -9,7 +9,7 @@
 [![Live Showcase](https://img.shields.io/badge/在线交互展台-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-735_Passed_Dual--OS-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-748_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md) · [**在线交互展台（多层走线 + 3D 滑块）**](https://linxi27667.github.io/agent-eda-flow/) · [**下载 `.eext v4.0.0` 伴生扩展**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**立项目标验收表**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**English**](README_EN.md)
@@ -64,16 +64,22 @@ irm https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/set
 # 2. macOS / Linux 一键安装依赖 + 体检 + 挂载 47 MCP
 curl -fsSL https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.sh | bash
 ```
-> 本地克隆后也可指定单个宿主：`pwsh -NoProfile -File scripts/setup.ps1 -Client cursor` 或 `bash scripts/setup.sh --client claude`（支持 `cursor | claude | codex | antigravity | workbuddy | all | none`）。
+> 本地克隆后也可使用 30 秒接入向导（严守 `47` MCP 冻结，自动检测 Python / `.venv` / `uv` / `node` / 嘉立创端口）：
+> - `uv run agent-eda init-mcp --client all` — 零写入预览 5 大客户端（`claude | cursor | codex | antigravity | windsurf`）JSON/TOML 配置；
+> - `uv run agent-eda init-mcp --client cursor --apply` — 原子合并目标配置并自动生成 `.bak` 备份（保留全部既有 MCP 服务；亦可用 `scripts/setup.ps1 -Client cursor` / `scripts/setup.sh --client claude`）。
 
-### 路径 C：完整 CLI · 2 秒跑通 4 套开源 `.eprj3` 工程案例（推荐评委 & 源码复现）
+### 路径 C：完整 CLI · 2 秒跑通 4 套开源 `.eprj3` 工程 + 10 秒打样省钱体检（推荐评委 & 源码复现）
 ```bash
 git clone https://github.com/linxi27667/agent-eda-flow.git && cd agent-eda-flow
 uv sync --extra dev                                                              # 或：pip install -e ".[dev]"
 uv run python scripts/run_competition_cases.py --out-dir out/competition_demo    # 2 秒验完 4 套开源工程
 uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/board_eprj3 --benchmark-mutations
+
+# 10 秒对比嘉立创免费打样券红线 + SMT 基础库换料省费（输出零 CDN HTML 报告）
+uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
+uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board  --html out/case2_fixed_cost.html
 ```
-运行后终端末行输出 `"all_cases_verified": true`，完整评委验收命令与预期断言见 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md)。
+运行后终端末行输出 `"all_cases_verified": true`；`fab-cost` 实测可将 `faulty_board`（`FAIL`：2 处 4L 信号盘中孔 + `0.203mm` 小孔 + 4 种扩展料换基础库，5 片整单 `¥355~¥644 → 优化 ¥80~¥110`）与 `fixed_board`（**`PASS · 4L 免费券 5片 ¥0`**）一目了然对比呈现。完整评委验收命令与预期断言见 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md)。
 
 ### 收藏即用：直接复制发给 AI 的 2 段实战提示词
 
@@ -85,12 +91,12 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 > 3. 确认后再按「70% 布局 / 30% 布线」与两阶段丝印流程，调用 19 模式 pcb-ruler + draw-pcb 分步推进，输出每轮实测指标，严禁调用任何自动布线求解器。
 > ```
 
-> **场景 2 · 投板前硬核复核与 BOM 省费体检**（对任意已有 `.eprj3` / `.epro2` 工程）
+> **场景 2 · 投板前硬核复核与打样/BOM 省费体检**（对任意已有 `.eprj3` / `.epro2` 工程）
 > ```text
 > 请使用 agent-eda-flow 对我当前工程（路径：<你的工程目录>）做一次零放水的投板前硬核体检：
-> 1. 依次运行 review、bom-optimize、pi-audit、pcb-audit --strict-3d 与 tapeout-signoff；
-> 2. 按三态裁决（PASS / FAIL / UNMEASURED）列出所有硬错精确坐标、3D 模型缺失率、扩展库可省 SMT 换料费（¥）与独立丝印/双面可焊性隐患；
-> 3. 未测项明确标 UNMEASURED，严禁编造 DRC 结论，最后给出按风险排序的最小返修补丁清单。
+> 1. 依次运行 review、fab-cost、bom-optimize、pi-audit、pcb-audit --strict-3d 与 tapeout-signoff；
+> 2. 按三态裁决（PASS / FAIL / UNMEASURED）列出所有硬错精确坐标、嘉立创免费打样券红线（尺寸/盘中孔/最小钻孔）、3D 模型缺失率、扩展库换基础库可省换料费（¥）与独立丝印/双面可焊性隐患；
+> 3. 未测项明确标 UNMEASURED，严禁编造 DRC 结论，最后给出按风险与省费收益排序的最小返修补丁清单。
 > ```
 
 ---
@@ -128,7 +134,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 ## 三、深度演进、源码地图与全量工具明细（按需展开）
 
 <details>
-<summary><b>展开查看：Wave 7.5 → 7.8 六大核心技术跃升 & Candis 纯净红铜规范</b></summary>
+<summary><b>展开查看：Wave 7.5 → 7.9 核心技术跃升 & Candis 纯净红铜规范</b></summary>
 
 <br>
 
@@ -140,6 +146,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`Wave 7.6.1`** (`bb43ad1`) | **双面可焊性硬门禁与高件焊接阴影**：双面逐焊盘 OBB **`solderability_pad_clearance`**（跨面 `L12` TH ↔ 背面 SMD `<6.0 mil` 硬错，豁免 ±135° RF Y 型共享焊盘）与 **`tall_connector_solder_shadow`**（`<8.0 mil` 告警）。 | **9/9 开源标杆板对比 `58d0394` 全部 `delta = +0` 零回归**（`sp=0E`, `sh=0`）。 |
 | **`Wave 7.7`** (`48623eb`) | **100% 器件 3D 标准化、`P26`、独立 `STRING` 丝印硬门禁、白框防粘连与两阶段丝印/纯净红铜规范**：① `passive-3d.js` 绑定 13 套开源标杆板实证官方 3D 模型（`0201–1206` R/C 与 `L0201/L0402/L0603`），`--live` 优先走 `SYS_LIB` 水化阻容感；② 新增 **`P26_PART_STANDARDIZATION_AND_3D`**（`--strict-3d` 硬拦缺失 3D、BOM 封装碎片化与 `$1N*`/`$2N*` 匿名电源/开关网）；③ 升级 `S4`（`P21` + `signoff_engine`）将全部 `layer_id in {3,4}` 独立功能 `STRING` 纳入压盘/压孔/压框/互撞检查（豁免板外图例与 `JLCJLC*`）；④ `P21` 补齐白框 `silk_bbox` 贴死/微交叠分级告警；⑤ 固化**两阶段丝印流程（Stage A→B→C）**与 **`Candis` 纯净红铜双色高亮规范**。 | 5 块满 3D 标杆板全部 **`100.0%` 命中**；真机 `V4.1.128` WebGPU 实拍验证 **`0402/0603/0805` `8/8` 真实 3D 实体（零空焊盘）**；`eprj3 153/153 + 90/90`。 |
 | **`Wave 7.8`** | **洁净室吸收官方开源 `easyeda-enhanced-pcb-skill` / `easyeda-enhanced-schematic-skill` 精华（零黑盒 · 47 MCP 冻结 · `pcb-ruler` 14→19 模式）**：① **`hs_diff_geometry.py`**：同心圆弧 45° 拐角与差分对（共享圆心）、真圆顶相切圆弧绕线（禁平顶）+ 并行通道联合调长、有序路径双向局部窗口采样（`via_stagger`/`station_delta`）、同组同层/Type-C `A6-B6` 桥接检查、`<90°` 锐角切线审计；② **`fanout_channel_gate.py`**：解析圆弧/椭圆盘精确铜距、1:1 离线镜像原生 `ClearanceError`（`11.8 mil` 板边 + `PROHIBIT` 重叠 + `Track↔Via`）、非累加连续净宽尺子、贴盘避障扇出门禁、`<=26 mil` 回流地孔优选；③ **`corridor_power_audit.py`**：RS-274X 实铜参考层投影回流走廊（接 `tapeout_signoff`）、IPC-2221 支路电流/IR 压降预算、四线开尔文防劫持审查；④ **`sch_links_guard.py`**：`sch-compose/v1` 声明式 `links` 引脚支路扩展 + 滤波顺序/Type-C 双 CC/USB `VBUS` 浪涌/晶振负载拓扑防呆（接 `sch-audit`）。 | `ruff 0`、`MCP=47`、新增 4 模块 AST 零黑盒、`+66` 新单测与集成测全绿，全量 `pytest` 零失败。 |
+| **`Wave 7.9`** | **嘉立创打样省钱红线体检、30 秒 5 客户端零门槛接入与便携分发**：① **`fab_cost_audit.py`（`agent-eda fab-cost`）**：核查 2L/4L/6L 免费打样券红线（尺寸/盘中孔/最小钻孔/盲埋孔/异形加价）、SMT 扩展库 1:1 换基础库省费与单/双面贴片成本，导出零 CDN 瑞士工程风 HTML 体检单；② **`mcp_quickstart.py`（`agent-eda init-mcp`）**：环境体检 + Claude Code / Cursor / Codex / Antigravity / Windsurf 5 客户端 JSON/TOML 预览与 `.bak` 原子合并；③ **`SKILL.md` / `docs/JUDGES_GUIDE.md` / `packaging/`**：`npx skills add` 标准化 Skill、3 分钟评委剧本与 PyInstaller 便携打包方案（严守 47 MCP 冻结）。 | `case2 faulty_board FAIL ¥355~644→¥80~110` vs `fixed_board PASS 5片¥0`；`MCP=47/47/47` 严格冻结；Pages 展台新增交互接入器与实测对比卡，零 CDN 门禁 0 违规。 |
 
 **`Candis-ESP32S31` 纯净红铜双色高亮标准**：顶层铺地与功率 `FILL` 铜皮默认保持原生红铜（`specialColor = null`），全板仅给高速差分（`#00FF00`）与 `50Ω` RF 走线（`#FFFF00`）双色高亮。
 
@@ -187,6 +194,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **综合签核 `passed`** | `false`（精准拦截） | `false`（诚实拦截剩余 `5` 处 `S4_SILK_OVER_PAD`） |
 | **反向物理 `ADC` 分压** | `1` Error：`MCU_ADC0 = 12.0V` 烧毁 IO | **`0` Error**：`2.182V <= 3.35V` |
 | **立创 SMT 基础库省费** | 提示可省换料费 **`¥80.0`** | **`¥0.0`** |
+| **免费打样券与 5 片整单（`fab-cost`）** | **`FAIL`**（2 处 4L 信号盘中孔 + `0.203mm` 小孔 + 4 种扩展料换基础库省 `¥60`，整单 `¥355~¥644 → 优化 ¥80~¥110`） | **`PASS`（4L 免费券 5 片 `¥0`）**（`0` 信号盘中孔、`0.307mm` 过孔、基础库 `6` 种，整单 `¥120~¥179`） |
 | **PCB 红圈审计** | **`8` Error + `6` Warning** | **`0` Error** |
 | **IPC-2152 电源完整性** | **`1` Warning**：`VDD24V` `8.0mil` 咽喉 | **`0` Warning** |
 | **官方 `eprj3` 4 门禁** | `false` | **`true`** |
@@ -208,11 +216,11 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`sch-compose` / `sch-audit` / `sch-panel` / `sch-annotate`** | 0-Token 模块化排布 + **`G_SCH1..19`**（空白框/穿虚线框/交叉绕环）+ 右侧图外红框 PCB 建议面板与教材级标注 |
 | **`signal` / `draw-sch` / `draw-pcb` / `pcb-ruler`** | 自主画板主链路 + **19 模式确定性 PCB 制图尺子** + 护栏外层铺铜与工匠原语 |
 | **`pinmux-check` / `pin-swap` / `workflow-check`** | 手册真值表 PinMux 自愈、`EXTI`/AF 等价类安全换脚与 11 阶防呆状态机 |
-| **`review` / `audit` / `physics` / `bom-optimize` / `pcb-audit`** | 轨压传播与耐压验算、四类模块契约（W6）、基础库省费、**`P1..P26`（`--strict-3d`）+ 独立 `STRING` `S4` + 白框防粘连 + 双面可焊性** |
+| **`review` / `audit` / `physics` / `bom-optimize` / `fab-cost` / `pcb-audit`** | 轨压传播与耐压验算、四类模块契约（W6）、**嘉立创免费打样券红线 + SMT 基础库换料省费 + 零 CDN HTML 报告**、**`P1..P26`（`--strict-3d`）+ 独立 `STRING` `S4` + 白框防粘连 + 双面可焊性** |
 | **`signoff` / `ground-stitch` / `lens` / `tapeout-signoff`** | 六重签核、缝合地孔、局部显微接触表、**RS-274X/Excellon 实铜矢量 LVS（W2）+ 24 变异体基准 + 三态裁决（`0/1/2`）** |
 | **`client-verify` / `client-project` / `client-open`** | 原生 `sch-drc` / `pcb-drc`、重铺铜回存、**4 视角 WebGPU 3D `VERIFIED`**、`--export-fab` 导出真 Gerber/BOM/CPL |
 | **`spice` / `diff` / `ibom` / `handoff`** | 受控 `ngspice` 验收（W4）、红绿 PR Diff + `ECO.md`、零 CDN `ibom.html`、`BOARD_PINS_SPEC_SHA256` C11 契约 |
-| **`mcp` / `mcp-install`**（`47` 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy / Cursor / Claude / Codex / Antigravity |
+| **`mcp` / `init-mcp` / `mcp-install`**（`47` 工具 JSON-RPC stdio 冻结） | 环境体检 + Claude Code / Cursor / Codex / Antigravity / Windsurf / WorkBuddy 30 秒预览与 `.bak` 原子合并 |
 
 - **现行 `Wave 7.8` 契约**：`validate-schemas`（OpenAI / Anthropic / Gemini **`47/47/47`** 零违例），`deterministic-mcp`（**`6/6 PASS`**），**9/9 开源标杆板校准**（5 块满 3D 板 `100.0%`、白框防粘连 `+0` 新增 `ERROR`）。
 - **历史 `v1.9.0` 真实 API 基线**：保留 5 家旗舰模型原始 JSON 证据，详见 [evals/RESULTS.md](evals/RESULTS.md)。
@@ -226,8 +234,8 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 - **嘉立创 EDA 专业版伴生扩展（`.eext v4.0.0`）**：完整说明见 [`extension/README.md`](extension/README.md)，本地构建：`uv run python scripts/build_extension.py`（输出 `extension/dist/agent-eda-flow-companion-4.0.0.eext`）。
 - **开源硬件工程与四层板 EMC 实战宝典（16 篇手册 + Agent Skill）**：仓根标准化 Skill 见 [`SKILL.md`](SKILL.md)，完整中文红线与 16 篇手册见 [`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)（`SCH-00..07` + `PCB-01..06` + [布局布线工作流](skills/agent-eda-flow/references/pcb-design-workflow.md) + [官方资料索引](skills/agent-eda-flow/references/pcb-design-sources.md)）。
 - **双平台质量门禁（[`.github/workflows/ci.yml`](.github/workflows/ci.yml) · Ubuntu + Windows）**：
-  - `uv run ruff check src tests evals scripts`：**`All checks passed!`**
-  - `uv run pytest -q`：**`735 passed, 7 skipped, 0 failed`**（CI `52969559788`）
+  - `uv run ruff check src tests evals scripts packaging/pyinstaller_entry.py`：**`All checks passed!`**
+  - `uv run pytest -q`：**`748 passed, 2 skipped, 0 failed`**（`750` 总用例；双平台 CI 含 Ubuntu + Windows）
   - `(cd vendor/easyeda-eprj3 && npm test)`：`smoke.js` **`153/153`** · `dfm.js` **`90/90`**（[`vendor/easyeda-eprj3`](vendor/easyeda-eprj3)）
   - `validate-schemas`：**`47/47/47`** · `deterministic-mcp`：**`6/6 PASS`** · `AGENTS.md`：`7,444 B`（`<= 8,192 B`）
 

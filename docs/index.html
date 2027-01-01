@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>agent-eda-flow · Wave 7.8 Interactive Multi-Layer PCB Explorer &amp; 5-Board Showcase</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2310B981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='800' font-size='14' fill='%23052E16'%3EAE%3C/text%3E%3C/svg%3E">
+<title>agent-eda-flow · v4.0.0 Interactive Multi-Layer PCB Explorer, 30s MCP Setup &amp; Fab Cost Guard</title>
 <style>
 :root {
   /* Dark Precision Workbench Tokens */
@@ -37,6 +38,9 @@
   --copper: #B46918;
   --copper-tint: #FAF3E8;
   --copper-line: #E5CFAF;
+  --danger: #B42318;
+  --danger-tint: #FEF2F2;
+  --danger-line: #FECACA;
 
   --sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
@@ -364,6 +368,154 @@ img { display: block; max-width: 100%; }
 .section { padding: 44px 0; border-bottom: 1px solid var(--border); }
 .section:last-of-type { border-bottom: none; }
 
+/* Section 02: 30-Second MCP Quickstart Configurator */
+.qs-banner-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
+}
+.qs-mini-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+}
+.qs-mini-meta { min-width: 0; flex: 1; }
+.qs-mini-title { margin: 0 0 3px; font-size: 14px; font-weight: 700; color: var(--ink); }
+.qs-mini-desc { margin: 0; font-size: 12.5px; color: var(--ink-muted); line-height: 1.45; }
+.qs-shell {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+}
+.qs-tabs {
+  display: flex; align-items: center; gap: 6px; padding: 10px 14px;
+  background: var(--surface-alt); border-bottom: 1px solid var(--border); overflow-x: auto;
+}
+.qs-tab {
+  padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--ink-body); font-size: 12.5px; font-weight: 600;
+  min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.qs-tab:hover { border-color: var(--ink); color: var(--ink); }
+.qs-tab.active { background: var(--ink); border-color: var(--ink); color: #FFFFFF; }
+.qs-body {
+  padding: 18px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); gap: 18px; align-items: start;
+}
+.qs-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.qs-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-muted); }
+.qs-path-pill {
+  font-family: var(--mono); font-size: 12px; color: var(--ink);
+  background: var(--surface-alt); border: 1px solid var(--border-strong);
+  border-radius: 4px; padding: 2px 8px; word-break: break-all;
+}
+.qs-fmt-pill {
+  font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent);
+  background: var(--accent-tint); border: 1px solid var(--accent-line);
+  border-radius: 4px; padding: 2px 7px; min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.qs-code-box {
+  background: #0E131A; border: 1px solid #252D38; border-radius: 6px; overflow: hidden; min-width: 0;
+}
+.qs-code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; background: #141A23; border-bottom: 1px solid #252D38;
+  font-size: 12px; color: #94A3B8;
+}
+.qs-code-pre {
+  margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+  color: #E2E8F0; overflow-x: auto; white-space: pre; tab-size: 2;
+}
+.qs-copy-btn {
+  height: 26px; padding: 0 10px; border-radius: 4px;
+  border: 1px solid #3B4656; background: #1C2532; color: #E2E8F0;
+  font-size: 11.5px; font-weight: 600; min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.qs-copy-btn:hover { border-color: #94A3B8; color: #FFFFFF; }
+.qs-copy-btn.copied { background: var(--accent-bright); border-color: var(--accent-bright); color: #052E16; }
+.qs-copy-light {
+  height: 30px; padding: 0 11px; border-radius: 4px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
+  font-size: 12px; font-weight: 600; min-width: 0; flex-shrink: 0; white-space: nowrap;
+}
+.qs-copy-light:hover { border-color: var(--ink); background: var(--surface-subtle); }
+.qs-copy-light.copied { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
+.qs-note {
+  padding: 10px 12px; border-radius: 5px; border: 1px solid var(--border);
+  background: var(--surface-subtle); font-size: 12.5px; color: var(--ink-body); line-height: 1.5;
+}
+.qs-boot-bar {
+  padding: 12px 18px; border-top: 1px solid var(--border); background: var(--surface-subtle);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+.qs-boot-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.qs-os-tabs { display: flex; gap: 5px; flex-shrink: 0; }
+.qs-boot-cmd {
+  font-family: var(--mono); font-size: 12px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+  padding: 5px 10px; overflow-x: auto; max-width: 100%; white-space: nowrap; min-width: 0; flex: 1;
+}
+
+/* Section 03: Free-Fab & SMT Cost Guard Comparison */
+.fc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.fc-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  padding: 18px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+}
+.fc-card.fail-card { border-color: var(--danger-line); }
+.fc-card.pass-card { border-color: var(--accent-line); }
+.fc-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.fc-title { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink); }
+.fc-spec { margin: 3px 0 0; font-family: var(--mono); font-size: 12px; color: var(--ink-muted); }
+.badge-fail { background: var(--danger-tint); color: var(--danger); border: 1px solid var(--danger-line); }
+.fc-metrics {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--border); border-radius: 5px; overflow: hidden;
+}
+.fc-mcell {
+  padding: 10px 11px; border-right: 1px solid var(--border); background: var(--surface-subtle); min-width: 0;
+}
+.fc-mcell:last-child { border-right: none; }
+.fc-mk { font-size: 11px; color: var(--ink-muted); line-height: 1.3; }
+.fc-mv {
+  margin-top: 3px; font-family: var(--mono); font-variant-numeric: tabular-nums;
+  font-size: 14.5px; font-weight: 700; color: var(--ink);
+}
+.fc-mv.danger { color: var(--danger); }
+.fc-mv.ok { color: var(--accent); }
+.fc-msub {
+  margin-top: 2px; font-family: var(--mono); font-variant-numeric: tabular-nums;
+  font-size: 11px; color: var(--ink-muted);
+}
+.fc-checks { display: flex; flex-direction: column; gap: 7px; }
+.fc-row {
+  display: flex; align-items: flex-start; gap: 9px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle);
+  font-size: 12.5px; line-height: 1.45; color: var(--ink-body);
+}
+.fc-tag {
+  font-family: var(--mono); font-size: 11px; font-weight: 700; padding: 1px 6px;
+  border-radius: 3px; min-width: 0; flex-shrink: 0; white-space: nowrap; margin-top: 1px;
+}
+.fc-tag.fail { background: var(--danger-tint); color: var(--danger); border: 1px solid var(--danger-line); }
+.fc-tag.pass { background: var(--accent-tint); color: var(--accent); border: 1px solid var(--accent-line); }
+.fc-tag.warn { background: var(--copper-tint); color: var(--copper); border: 1px solid var(--copper-line); }
+.fc-tag.swap { background: var(--surface-alt); color: var(--ink); border: 1px solid var(--border-strong); }
+.fc-summary {
+  margin-top: auto; padding: 11px 13px; border-radius: 5px; font-size: 12.5px; line-height: 1.5;
+  border: 1px solid var(--accent-line); background: var(--accent-tint); color: var(--ink-body);
+}
+.fc-summary.neutral { border-color: var(--border); background: var(--surface-subtle); }
+.fc-summary strong { color: var(--accent); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.fc-cli-bar {
+  margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.fc-cli-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.fc-cli-note { font-size: 12px; color: var(--ink-muted); margin: 0; }
+.wave-banner {
+  margin-top: 12px; background: var(--surface); border: 1px solid var(--accent-line); border-radius: 6px;
+  padding: 16px 18px; display: flex; flex-direction: column; gap: 8px;
+}
+.wave-banner-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.wave-banner h3 { margin: 0; font-size: 15px; color: var(--ink); }
+.wave-banner ul { margin: 0; padding-left: 16px; font-size: 13px; color: var(--ink-body); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 20px; }
+.wave-banner li { margin: 0; }
+
 /* Section 02: Before/After Split-Curtain Slider */
 .split-2 { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .split-2 > * { min-width: 0; max-width: 100%; }
@@ -508,6 +660,7 @@ code {
   font-family: var(--mono); font-size: 12px; background: var(--surface-alt);
   padding: 0 4px; border-radius: 3px; color: var(--ink);
 }
+h2 code, h3 code { white-space: nowrap; }
 
 /* Section 05: Wave Evolution 3x2 */
 .wave-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -585,7 +738,8 @@ tbody tr:last-child td { border-bottom: none; }
   .pv-main { grid-template-columns: 1fr; height: auto; }
   .pv-stage { height: 440px; border-right: none; border-bottom: 1px solid var(--dark-border); }
   .pv-side { height: auto; max-height: 460px; }
-  .workbench, .split-2 { grid-template-columns: 1fr; }
+  .workbench, .split-2, .qs-body, .qs-banner-grid, .fc-grid { grid-template-columns: 1fr; }
+  .wave-banner ul { grid-template-columns: 1fr; }
   .sch-grid, .deliver-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 920px) {
@@ -614,9 +768,16 @@ tbody tr:last-child td { border-bottom: none; }
   .pv-board-name { font-size: 12px; }
   .pv-board-meta { font-size: 11px; }
   .thumb-grid, .wave-grid, .sch-grid, .deliver-grid { grid-template-columns: 1fr; }
-  .spec-grid { grid-template-columns: 1fr; }
-  .spec-cell { border-right: none; }
+  .spec-grid, .fc-metrics { grid-template-columns: 1fr; }
+  .spec-cell, .fc-mcell { border-right: none; }
   .spec-cell:nth-last-child(2) { border-bottom: 1px solid var(--border); }
+  .fc-mcell { border-bottom: 1px solid var(--border); }
+  .fc-mcell:last-child { border-bottom: none; }
+  .qs-mini-card { flex-direction: column; align-items: flex-start; }
+  .qs-tabs { flex-wrap: wrap; overflow-x: visible; }
+  .qs-body { padding: 12px; }
+  .qs-boot-bar { padding: 10px 12px; }
+  .fc-card { padding: 14px; }
   .stage-canvas { min-height: 240px; }
   .ba-tag { font-size: 10px; padding: 2px 5px; }
 }
@@ -629,15 +790,17 @@ tbody tr:last-child td { border-bottom: none; }
     <a class="brand" href="#top">
       <span class="brand-mark">AE</span>
       <span class="brand-name">agent-eda-flow</span>
-      <span class="ver-chip">Wave 7.8</span>
+      <span class="ver-chip">v4.0.0</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
-      <a href="#explorer" data-zh="全线透视台" data-en="Trace Explorer">全线透视台</a>
-      <a href="#compare" data-zh="3D 抛光拉帘" data-en="3D Slider">3D 抛光拉帘</a>
-      <a href="#workbench" data-zh="五板实拍" data-en="5-Board Gallery">五板实拍</a>
-      <a href="#workflow" data-zh="原理图与架构" data-en="Schematics">原理图与架构</a>
-      <a href="#evolution" data-zh="版本演进" data-en="Wave 7.5–7.8">版本演进</a>
-      <a href="#boundaries" data-zh="边界与门禁" data-en="Verification">边界与门禁</a>
+      <a href="#explorer" data-zh="全线透视台" data-en="Explorer">全线透视台</a>
+      <a href="#quickstart" data-zh="30秒接入" data-en="30s Setup">30秒接入</a>
+      <a href="#fabcost" data-zh="打样省钱" data-en="Fab Cost">打样省钱</a>
+      <a href="#compare" data-zh="3D 拉帘" data-en="3D Slider">3D 拉帘</a>
+      <a href="#workbench" data-zh="五板实拍" data-en="5 Boards">五板实拍</a>
+      <a href="#workflow" data-zh="原理图" data-en="Schematics">原理图</a>
+      <a href="#evolution" data-zh="版本演进" data-en="Evolution">版本演进</a>
+      <a href="#boundaries" data-zh="边界门禁" data-en="Gates">边界门禁</a>
     </nav>
     <div class="top-actions">
       <button id="lang-toggle" class="btn btn-dark" type="button">EN / 中文</button>
@@ -653,10 +816,11 @@ tbody tr:last-child td { border-bottom: none; }
       <div>
         <span class="hero-kicker" data-zh="#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源" data-en="#JLCPCB EDA AI Contest · Tooling Track · MIT License">#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源</span>
         <h1 class="hero-title" data-zh="看得见每一根走线的零黑盒 AI 自主画板展台" data-en="Zero-Black-Box AI PCB Base &amp; Full-Trace Interactive Showcase">看得见每一根走线的零黑盒 AI 自主画板展台</h1>
-        <p class="hero-sub" data-zh="Wave 7.8 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具与 `.eext v4.0.0` 伴生扩展驱动嘉立创 EDA 专业版（`.eprj3` / `.epro2`）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。" data-en="Wave 7.8 removes all 12 legacy black-box auto-solvers in favor of 19 deterministic drafting rulers, 47 active MCP tools, and the `.eext v4.0.0` companion extension for EasyEDA Pro (`.eprj3` / `.epro2`). Explore all 27,529 real copper tracks and 6,918 vias across 5 boards directly in your browser.">Wave 7.8 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具与 <code>.eext v4.0.0</code> 伴生扩展驱动嘉立创 EDA 专业版（<code>.eprj3</code> / <code>.epro2</code>）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。</p>
+        <p class="hero-sub" data-zh="v4.0.0 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具、嘉立创免费打样省钱体检与 `.eext v4.0.0` 伴生扩展驱动嘉立创 EDA 专业版（`.eprj3` / `.epro2`）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。" data-en="v4.0.0 removes all 12 legacy black-box auto-solvers in favor of 19 deterministic drafting rulers, 47 active MCP tools, JLCPCB free-fab cost auditing, and the `.eext v4.0.0` companion extension for EasyEDA Pro (`.eprj3` / `.epro2`). Explore all 27,529 real copper tracks and 6,918 vias across 5 boards directly in your browser.">v4.0.0 彻底移除全部 12 个旧黑盒自动求解器，以 19 模式确定性制图尺子、47 现役 MCP 工具、嘉立创免费打样省钱体检与 <code>.eext v4.0.0</code> 伴生扩展驱动嘉立创 EDA 专业版（<code>.eprj3</code> / <code>.epro2</code>）。下方直接开放 5 块真实板卡共 27,529 段走线与 6,918 颗过孔供在线逐层查验、高亮网络与回放布线。</p>
         <div class="hero-actions">
           <a class="btn btn-emerald" href="#explorer" data-zh="进入全线交互透视台" data-en="Open Full-Trace Explorer">进入全线交互透视台</a>
-          <a class="btn btn-dark" style="height:34px;font-size:13px;" href="#compare" data-zh="拖动 3D 抛光对比" data-en="3D Before/After Slider">拖动 3D 抛光对比</a>
+          <a class="btn btn-dark" style="height:34px;font-size:13px;" href="#quickstart" data-zh="30 秒接入 MCP / Skill" data-en="30s MCP &amp; Skill Setup">30 秒接入 MCP / Skill</a>
+          <a class="btn btn-dark" style="height:34px;font-size:13px;" href="#fabcost" data-zh="打样省钱实测" data-en="Free-Fab Cost Guard">打样省钱实测</a>
           <a class="btn btn-dark" style="height:34px;font-size:13px;" href="assets/ibom_titanedge.html" target="_blank" rel="noopener" data-zh="TitanEdge 交互式 iBOM" data-en="TitanEdge iBOM">TitanEdge 交互式 iBOM</a>
         </div>
         <div class="hero-kpis">
@@ -722,11 +886,85 @@ tbody tr:last-child td { border-bottom: none; }
     </div>
   </section>
 
-  <!-- 02: Interactive 3D Before/After Split-Curtain Slider & Guarded Pour -->
+  <!-- 02: 30-Second Zero-Friction MCP Quickstart & Companion Links -->
+  <section id="quickstart" class="section">
+    <div class="container">
+      <div class="sec-head">
+        <div class="sec-num">02 / 30-SECOND MCP &amp; SKILL QUICKSTART</div>
+        <h2 class="sec-title" data-zh="30 秒零门槛接入器（5 大 AI 客户端 + `.eext v4.0.0` + Agent Skill）" data-en="30-Second Zero-Friction Setup (5 MCP Clients + `.eext v4.0.0` + Agent Skill)">30 秒零门槛接入器（5 大 AI 客户端 + <code>.eext v4.0.0</code> + Agent Skill）</h2>
+        <p class="sec-desc" data-zh="按需选择你的 AI 编程客户端，一键复制可直接粘贴的 MCP 配置或 `agent-eda init-mcp --client <name> --apply` 自动合并命令（自动生成 `.bak` 备份、保留既有 MCP 服务、严守 `47` 个精简工具冻结）。无需 Python 也可直接导入 `.eext` 伴生扩展。" data-en="Pick your AI client to copy a paste-ready MCP snippet or run `agent-eda init-mcp --client <name> --apply` (atomic merge with automatic `.bak` backup, preserving existing servers, strictly frozen at `47` MCP tools). Hardware engineers can also import the zero-Python `.eext` companion extension directly.">按需选择你的 AI 编程客户端，一键复制可直接粘贴的 MCP 配置或 <code>agent-eda init-mcp --client &lt;name&gt; --apply</code> 自动合并命令（自动生成 <code>.bak</code> 备份、保留既有 MCP 服务、严守 <code>47</code> 个精简工具冻结）。无需 Python 也可直接导入 <code>.eext</code> 伴生扩展。</p>
+      </div>
+
+      <div class="qs-banner-grid">
+        <div class="qs-mini-card">
+          <div class="qs-mini-meta">
+            <h3 class="qs-mini-title" data-zh="免 Python · 嘉立创专业版伴生扩展（`.eext v4.0.0`）" data-en="Zero-Python EasyEDA Pro Companion Extension (`.eext v4.0.0`)">免 Python · 嘉立创专业版伴生扩展（<code>.eext v4.0.0</code>）</h3>
+            <p class="qs-mini-desc" data-zh="275 KB 纯离线即装即用：选件透视、一键体检标红、22 套叠层阻抗、电源树与 C11 `board_pins.h` 导出。" data-en="275 KB pure-offline package: part inspector, one-click board health check, 22 stackup impedances, power tree &amp; C11 `board_pins.h`.">275 KB 纯离线即装即用：选件透视、一键体检标红、22 套叠层阻抗、电源树与 C11 <code>board_pins.h</code> 导出。</p>
+          </div>
+          <a class="btn btn-primary" href="https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext" target="_blank" rel="noopener" data-zh="下载 .eext v4.0.0" data-en="Download .eext v4.0.0">下载 .eext v4.0.0</a>
+        </div>
+
+        <div class="qs-mini-card">
+          <div class="qs-mini-meta">
+            <h3 class="qs-mini-title" data-zh="1 行安装硬件工程 Skill（含 16 篇原理图 &amp; EMC 实战手册）" data-en="One-Line Agent Skill Install (16 Hardware &amp; EMC Playbooks)">1 行安装硬件工程 Skill（含 16 篇原理图 &amp; EMC 实战手册）</h3>
+            <p class="qs-mini-desc"><code id="qs-skill-cmd">npx skills add linxi27667/agent-eda-flow</code></p>
+          </div>
+          <button type="button" class="qs-copy-light" id="qs-copy-skill" data-zh="复制命令" data-en="Copy">复制命令</button>
+        </div>
+      </div>
+
+      <div class="qs-shell">
+        <div id="qs-tabs" class="qs-tabs" role="tablist" aria-label="Select MCP Client"></div>
+        <div id="qs-body" class="qs-body"></div>
+        <div class="qs-boot-bar">
+          <div class="qs-boot-left">
+            <div class="qs-os-tabs" id="qs-os-tabs">
+              <button type="button" class="seg-btn active" data-os="win">Windows</button>
+              <button type="button" class="seg-btn" data-os="unix">macOS / Linux</button>
+            </div>
+            <div class="qs-boot-cmd" id="qs-boot-cmd">irm https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.ps1 | iex</div>
+          </div>
+          <button type="button" class="qs-copy-light" id="qs-copy-boot" data-zh="复制一键安装脚本" data-en="Copy Setup Script">复制一键安装脚本</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 03: Free-Fab & SMT Cost Guard Real-Board Comparison -->
+  <section id="fabcost" class="section">
+    <div class="container">
+      <div class="sec-head">
+        <div class="sec-num">03 / FREE-FAB &amp; SMT COST GUARD</div>
+        <h2 class="sec-title" data-zh="实测打样省钱对比卡（嘉立创免费打样券红线 + SMT 基础库换料审计）" data-en="Real-Board Free-Fab &amp; SMT Cost Guard Comparison (JLCPCB Rules)">实测打样省钱对比卡（嘉立创免费打样券红线 + SMT 基础库换料审计）</h2>
+        <p class="sec-desc" data-zh="全部数字直接来自开源示例工程 `examples/case2-4layer-mcu-emc-audit/`（`faulty_board` vs `fixed_board`）的 `agent-eda fab-cost --json` 实跑结果，零编造、零外部 CDN，并可导出瑞士工程风独立 HTML 体检报告。" data-en="All figures are captured verbatim from live `agent-eda fab-cost --json` runs on open-source `examples/case2-4layer-mcu-emc-audit/` (`faulty_board` vs `fixed_board`) — zero fabricated numbers, zero external CDNs, with standalone HTML report export.">全部数字直接来自开源示例工程 <code>examples/case2-4layer-mcu-emc-audit/</code>（<code>faulty_board</code> vs <code>fixed_board</code>）的 <code>agent-eda fab-cost --json</code> 实跑结果，零编造、零外部 CDN，并可导出瑞士工程风独立 HTML 体检报告。</p>
+      </div>
+
+      <div id="fc-grid" class="fc-grid"></div>
+
+      <div class="fc-cli-bar">
+        <div class="fc-cli-top">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <strong style="font-size:13.5px;color:var(--ink);" data-zh="10 秒本地复现命令行" data-en="10-Second Local CLI Reproduction">10 秒本地复现命令行</strong>
+            <div class="ba-toggle" id="fc-cmd-tabs">
+              <button type="button" class="seg-btn active" data-fc="faulty" data-zh="埋坑版 faulty_board" data-en="faulty_board">埋坑版 faulty_board</button>
+              <button type="button" class="seg-btn" data-fc="fixed" data-zh="达标版 fixed_board" data-en="fixed_board">达标版 fixed_board</button>
+            </div>
+          </div>
+          <button type="button" class="qs-copy-light" id="fc-copy-cli" data-zh="复制复现命令" data-en="Copy Command">复制复现命令</button>
+        </div>
+        <div class="qs-code-box">
+          <pre class="qs-code-pre" id="fc-cli-pre">uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html</pre>
+        </div>
+        <p class="fc-cli-note" data-zh="说明：估算基于嘉立创常规 5 片打样与 SMT 工艺价目（扩展库换料费 ¥15/种，不含芯片器件本身采购价），实际费用以下单页实时核价为准。" data-en="Note: Estimates reflect standard JLCPCB 5-board prototype &amp; SMT process tiers (¥15/SKU extended feeder fee, excluding bare component purchase cost); final pricing is subject to checkout.">说明：估算基于嘉立创常规 5 片打样与 SMT 工艺价目（扩展库换料费 ¥15/种，不含芯片器件本身采购价），实际费用以下单页实时核价为准。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04: Interactive 3D Before/After Split-Curtain Slider & Guarded Pour -->
   <section id="compare" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">02 / 3D STANDARDIZATION &amp; COPPER ANATOMY</div>
+        <div class="sec-num">04 / 3D STANDARDIZATION &amp; COPPER ANATOMY</div>
         <h2 class="sec-title" data-zh="可拖动 3D 标准化对比拉帘与护栏铺铜解剖" data-en="Interactive 3D Polish Split-Curtain Slider &amp; Guarded Pour Anatomy">可拖动 3D 标准化对比拉帘与护栏铺铜解剖</h2>
         <p class="sec-desc" data-zh="左右拖动滑块，0 像素误差逐颗比对 `TitanEdge-S31-4G-NFC v1` 在 Wave 7.7 抛光前（缺 163 颗 3D 模型、丝印压盘、无 Mark 点）与抛光后（243/243 100% 真实 3D、S4=0、3× 光学 Mark、原生 0-DRC）的真机 WebGPU 实拍。" data-en="Drag the handle to compare pixel-aligned EasyEDA Pro WebGPU 3D captures of `TitanEdge-S31-4G-NFC v1` before (163 bare pads) and after Wave 7.7 polish (243/243 100% real 3D solids, S4=0, 3× fiducials, native 0-DRC).">左右拖动滑块，0 像素误差逐颗比对 <code>TitanEdge-S31-4G-NFC v1</code> 在 Wave 7.7 抛光前（缺 163 颗 3D 模型、丝印压盘、无 Mark 点）与抛光后（243/243 100% 真实 3D、S4=0、3× 光学 Mark、原生 0-DRC）的真机 WebGPU 实拍。</p>
       </div>
@@ -788,11 +1026,11 @@ tbody tr:last-child td { border-bottom: none; }
     </div>
   </section>
 
-  <!-- 03: Five-Board Production 3D/2D & Macro Workbench -->
+  <!-- 05: Five-Board Production 3D/2D & Macro Workbench -->
   <section id="workbench" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">03 / 5-BOARD 3D/2D &amp; MACRO SHOWCASE</div>
+        <div class="sec-num">05 / 5-BOARD 3D/2D &amp; MACRO SHOWCASE</div>
         <h2 class="sec-title" data-zh="五块真机验证板 3D / 2D / 4× 微距与 DRC 实拍展台" data-en="Five Verified Boards: 3D, 2D, 4× Macro &amp; Native DRC">五块真机验证板 3D / 2D / 4× 微距与 DRC 实拍展台</h2>
         <p class="sec-desc" data-zh="全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜、4 象限微距与原生 DRC 实拍（每张图 <= 350 KB、EXIF 已剥离）。点击画布进入 1×–4× 光学缩放平移灯箱，支持 `←` / `→` 切换视角。" data-en="All captures are native EasyEDA Pro V4.1.128 WebGPU 3D, 2D copper, 4-quadrant macros, and native DRC proofs (<= 350 KB, EXIF stripped). Click any viewport for 1×–4× zoom/pan lightbox with `←`/`→` keyboard navigation.">全部素材均为嘉立创 EDA 专业版 V4.1.128 原生 WebGPU 3D、2D 红铜、4 象限微距与原生 DRC 实拍（每张图 &lt;= 350 KB、EXIF 已剥离）。点击画布进入 1×–4× 光学缩放平移灯箱，支持 <code>←</code> / <code>→</code> 切换视角。</p>
       </div>
@@ -818,11 +1056,11 @@ tbody tr:last-child td { border-bottom: none; }
     </div>
   </section>
 
-  <!-- 04: Modular Schematic Gallery & Architecture -->
+  <!-- 06: Modular Schematic Gallery & Architecture -->
   <section id="workflow" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">04 / SCHEMATICS &amp; ZERO-BLACK-BOX ARCHITECTURE</div>
+        <div class="sec-num">06 / SCHEMATICS &amp; ZERO-BLACK-BOX ARCHITECTURE</div>
         <h2 class="sec-title" data-zh="模块化 0-DRC 原理图画廊与「真眼 · 真尺 · 铁闸」架构" data-en="Modular 0-DRC Schematic Gallery &amp; Eye / Ruler / Gate Architecture">模块化 0-DRC 原理图画廊与「真眼 · 真尺 · 铁闸」架构</h2>
         <p class="sec-desc" data-zh="实拍 `PocketEdge-S3-Mini v2` 全 4 页原生导出中文模块化原理图（`sch_drc = 0/0/0`，黑色虚线框解耦 + 短标零绕环），点击任意图纸可放大检视。" data-en="Native 4-sheet modular schematic from `PocketEdge-S3-Mini v2` (`sch_drc = 0/0/0`, black-dashed module frames, decoupled short net labels). Click any sheet to inspect at full resolution.">实拍 <code>PocketEdge-S3-Mini v2</code> 全 4 页原生导出中文模块化原理图（<code>sch_drc = 0/0/0</code>，黑色虚线框解耦 + 短标零绕环），点击任意图纸可放大检视。</p>
       </div>
@@ -846,12 +1084,12 @@ tbody tr:last-child td { border-bottom: none; }
     </div>
   </section>
 
-  <!-- 05: Wave 7.5 -> 7.8 Six Major Engineering Milestones (safe backtick code rendering!) -->
+  <!-- 07: Wave 7.5 -> 7.9 Engineering Milestones -->
   <section id="evolution" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">05 / WAVE 7.5 → 7.8</div>
-        <h2 class="sec-title" data-zh="六大关键版本跃升（零黑盒工程演进）" data-en="Six Major Engineering Milestones (Wave 7.5 → 7.8)">六大关键版本跃升（零黑盒工程演进）</h2>
+        <div class="sec-num">07 / WAVE 7.5 → 7.9</div>
+        <h2 class="sec-title" data-zh="核心工程演进（零黑盒制图尺子到投板省钱体检）" data-en="Engineering Milestones (Zero-Black-Box Rulers to Free-Fab Cost Guard)">核心工程演进（零黑盒制图尺子到投板省钱体检）</h2>
         <p class="sec-desc" data-zh="由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一项规则均绑定确定性单元测试与真机 DRC 实证。" data-en="Driven by 9 open-source golden boards and real 4L/6L/12L builds; every rule ships with deterministic tests and native DRC proofs.">由 9 块开源标杆板与真实 4L/6L/12L 复杂板卡倒逼演化，每一项规则均绑定确定性单元测试与真机 DRC 实证。</p>
       </div>
       <div class="wave-grid">
@@ -916,15 +1154,27 @@ tbody tr:last-child td { border-bottom: none; }
           </ul>
         </article>
       </div>
+      <div class="wave-banner">
+        <div class="wave-banner-head">
+          <span class="wave-tag">Wave 7.9 · v4.0.0</span>
+          <h3 data-zh="嘉立创免费打样省钱体检、5 客户端 30 秒 MCP 接入与便携打包" data-en="JLCPCB Free-Fab Cost Guard, 5-Client 30s MCP Setup &amp; Portable Packaging">嘉立创免费打样省钱体检、5 客户端 30 秒 MCP 接入与便携打包</h3>
+        </div>
+        <ul>
+          <li data-zh="`agent-eda fab-cost`：核查 2L/4L/6L 免费券红线（尺寸/盘中孔/最小钻孔/盲埋孔）与扩展库换基础库省费，导出零 CDN HTML 体检单" data-en="`agent-eda fab-cost`: audits 2L/4L/6L free-coupon redlines (size/VIPPO/min drill/HDI) &amp; basic-part swaps with zero-CDN HTML report"></li>
+          <li data-zh="`agent-eda init-mcp`：本机环境体检 + 5 大客户端（Claude/Cursor/Codex/Antigravity/Windsurf）JSON/TOML 预览与 `.bak` 原子合并" data-en="`agent-eda init-mcp`: environment doctor + 5-client JSON/TOML preview &amp; atomic `.bak` merge"></li>
+          <li data-zh="根目录 `SKILL.md`（`npx skills add`）与 `docs/JUDGES_GUIDE.md` 3 分钟验收剧本，47 个 MCP 工具继续严格冻结" data-en="Root `SKILL.md` (`npx skills add`) &amp; 3-minute `docs/JUDGES_GUIDE.md`, keeping all 47 MCP tools strictly frozen"></li>
+          <li data-zh="新增 `packaging/` 便携单文件打包方案与 `setup.ps1`/`setup.sh` 远程一键引导（`uv` 优先、自动回退 `pip`）" data-en="Added `packaging/` portable bundle recipe &amp; remote `setup.ps1`/`setup.sh` bootstrap (`uv` first, `pip` fallback)"></li>
+        </ul>
+      </div>
     </div>
   </section>
 
-  <!-- 06: Honest Boundaries & Wave 7.8 Verification Gates -->
+  <!-- 08: Honest Boundaries & Verification Gates -->
   <section id="boundaries" class="section">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-num">06 / HONEST BOUNDARIES &amp; VERIFICATION</div>
-        <h2 class="sec-title" data-zh="实证总表、极限压测边界与 Wave 7.8 门禁" data-en="Verified Board Matrix, Boundaries &amp; Wave 7.8 Gates">实证总表、极限压测边界与 Wave 7.8 门禁</h2>
+        <div class="sec-num">08 / HONEST BOUNDARIES &amp; VERIFICATION</div>
+        <h2 class="sec-title" data-zh="实证总表、极限压测边界与 v4.0.0 质量门禁" data-en="Verified Board Matrix, Boundaries &amp; v4.0.0 Verification Gates">实证总表、极限压测边界与 v4.0.0 质量门禁</h2>
         <p class="sec-desc" data-zh="如实区分已完成原生双零闭环板卡、微瑕提示与进行中的极限压测，不夸大完结度，不虚构任何未实跑指标。" data-en="Clearly distinguishes closed dual-zero boards, minor advisory notes, and ongoing stress-test work without overclaiming completion.">如实区分已完成原生双零闭环板卡、微瑕提示与进行中的极限压测，不夸大完结度，不虚构任何未实跑指标。</p>
       </div>
       <div class="table-wrap" style="margin-bottom:20px;">
@@ -1004,18 +1254,18 @@ tbody tr:last-child td { border-bottom: none; }
           <tbody>
             <tr>
               <td data-zh="静态检查" data-en="Ruff Lint">静态检查</td>
-              <td class="mono">ruff check src tests evals scripts</td>
+              <td class="mono">ruff check src tests evals scripts packaging/pyinstaller_entry.py</td>
               <td><span class="badge badge-pass">All checks passed!</span></td>
             </tr>
             <tr>
-              <td data-zh="全量单元测试（CI 双平台）" data-en="Full Pytest Suite (Dual-OS CI)">全量单元测试（CI 双平台）</td>
-              <td class="mono">pytest -q (Ubuntu &amp; Windows CI)</td>
-              <td><span class="badge badge-pass num">735 passed · 7 skipped · 0 failed</span></td>
+              <td data-zh="全量单元测试（双平台）" data-en="Full Pytest Suite (Dual-OS)">全量单元测试（双平台）</td>
+              <td class="mono">pytest -q (750 collected)</td>
+              <td><span class="badge badge-pass num">748 passed · 2 skipped · 0 failed</span></td>
             </tr>
             <tr>
               <td data-zh="无自动求解器 MCP 契约" data-en="Deterministic MCP Contract">无自动求解器 MCP 契约</td>
               <td class="mono">multi_model_bench.py --mode deterministic-mcp</td>
-              <td><span class="badge badge-pass num">6 / 6 PASS · 47 tools @ Wave 7.8</span></td>
+              <td><span class="badge badge-pass num">6 / 6 PASS · 47 tools @ v4.0.0</span></td>
             </tr>
             <tr>
               <td data-zh="MCP 工具冻结与三端 Schema" data-en="MCP Freeze &amp; Schemas">MCP 工具冻结与三端 Schema</td>
@@ -1065,9 +1315,11 @@ tbody tr:last-child td { border-bottom: none; }
 
 <footer class="footer">
   <div class="container footer-inner">
-    <span>agent-eda-flow · Wave 7.8 (v2.0.0) · MIT License · #嘉立创EDA AI生态热身赛</span>
+    <span>agent-eda-flow · v4.0.0 (Wave 7.9) · MIT License · #嘉立创EDA AI生态热身赛</span>
     <span>
       <a href="https://github.com/linxi27667/agent-eda-flow" target="_blank" rel="noopener">github.com/linxi27667/agent-eda-flow</a>
+      ·
+      <a href="https://github.com/linxi27667/agent-eda-flow/blob/main/docs/JUDGES_GUIDE.md" target="_blank" rel="noopener">JUDGES_GUIDE.md</a>
       ·
       <a href="https://github.com/linxi27667/agent-eda-flow/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener">ACCEPTANCE.md</a>
       ·
@@ -1245,12 +1497,131 @@ const BOARDS = [
   }
 ];
 
+const MCP_CLIENTS = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    format: "JSON",
+    path: "~/.claude.json",
+    alt_zh: "Claude Desktop 可粘贴至 %APPDATA%\\Claude\\claude_desktop_config.json（macOS：~/Library/Application Support/Claude/claude_desktop_config.json）。",
+    alt_en: "Claude Desktop uses %APPDATA%\\Claude\\claude_desktop_config.json (macOS: ~/Library/Application Support/Claude/claude_desktop_config.json).",
+    cli: "uv run agent-eda init-mcp --client claude --apply",
+    snippet: '{\n  "mcpServers": {\n    "agent-eda-flow": {\n      "command": "uv",\n      "args": ["--directory", "<REPO_PATH>", "run", "agent-eda", "mcp"]\n    }\n  }\n}'
+  },
+  {
+    id: "cursor",
+    name: "Cursor",
+    format: "JSON",
+    path: "~/.cursor/mcp.json",
+    alt_zh: "自动保留已有 mcpServers 条目；写入前先创建 mcp.json.bak，重启 Cursor 即可加载全部 47 个 MCP 工具。",
+    alt_en: "Preserves existing mcpServers entries, writes mcp.json.bak before updating, then restart Cursor to load all 47 MCP tools.",
+    cli: "uv run agent-eda init-mcp --client cursor --apply",
+    snippet: '{\n  "mcpServers": {\n    "agent-eda-flow": {\n      "command": "uv",\n      "args": ["--directory", "<REPO_PATH>", "run", "agent-eda", "mcp"]\n    }\n  }\n}'
+  },
+  {
+    id: "codex",
+    name: "Codex CLI",
+    format: "TOML",
+    path: "~/.codex/config.toml",
+    alt_zh: "原生 TOML 节原子合并（仅更新 [mcp_servers.agent-eda-flow]），不会覆盖模型或其他 MCP 配置。",
+    alt_en: "Atomically merges only [mcp_servers.agent-eda-flow] in TOML without touching models or other MCP sections.",
+    cli: "uv run agent-eda init-mcp --client codex --apply",
+    snippet: '[mcp_servers.agent-eda-flow]\ncommand = "uv"\nargs = ["--directory", "<REPO_PATH>", "run", "agent-eda", "mcp"]'
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    format: "JSON",
+    path: "~/.gemini/antigravity/mcp_config.json",
+    alt_zh: "可省略 --apply 先执行只读预览与环境体检（检测 Python、.venv、uv、node、嘉立创客户端与本地端口）。",
+    alt_en: "Omit --apply for a zero-write preview & environment doctor (checks Python, .venv, uv, node, EasyEDA Pro & local ports).",
+    cli: "uv run agent-eda init-mcp --client antigravity --apply",
+    snippet: '{\n  "mcpServers": {\n    "agent-eda-flow": {\n      "command": "uv",\n      "args": ["--directory", "<REPO_PATH>", "run", "agent-eda", "mcp"]\n    }\n  }\n}'
+  },
+  {
+    id: "windsurf",
+    name: "Windsurf",
+    format: "JSON",
+    path: "~/.codeium/windsurf/mcp_config.json",
+    alt_zh: "如本机未安装 uv，init-mcp 会自动回退绑定仓库 .venv Python 路径，无需手改绝对路径。",
+    alt_en: "If uv is not installed, init-mcp automatically falls back to the repository .venv Python executable.",
+    cli: "uv run agent-eda init-mcp --client windsurf --apply",
+    snippet: '{\n  "mcpServers": {\n    "agent-eda-flow": {\n      "command": "uv",\n      "args": ["--directory", "<REPO_PATH>", "run", "agent-eda", "mcp"]\n    }\n  }\n}'
+  }
+];
+
+const BOOT_SCRIPTS = {
+  win: "irm https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.ps1 | iex",
+  unix: "curl -fsSL https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.sh | bash"
+};
+
+const FAB_COST_CARDS = [
+  {
+    id: "faulty",
+    cls: "fail-card",
+    badgeCls: "badge-fail",
+    title_zh: "case2 / faulty_board（埋坑原板）",
+    title_en: "case2 / faulty_board (Unoptimized)",
+    spec_zh: "55.88 × 35.56 mm · 4L · FR-4 1.6mm · 绿油 · HASL",
+    spec_en: "55.88 × 35.56 mm · 4L · FR-4 1.6mm · Green · HASL",
+    verdict_zh: "FAIL · 不满足免费券",
+    verdict_en: "FAIL · Coupon Blocked",
+    metrics: [
+      { k_zh: "5 片裸板估算", k_en: "5-Pcs PCB Fab", v: "¥190~¥420", sub_zh: "触发 2 项加价红线", sub_en: "2 coupon blockers", vcls: "danger" },
+      { k_zh: "扩展库换料费", k_en: "Ext. Feeder Fee", v: "¥90", sub_zh: "基础 3 · 扩展 6 (¥15/种)", sub_en: "Basic 3 · Ext 6 (¥15/SKU)", vcls: "" },
+      { k_zh: "5 片整单估算", k_en: "Est. 5-Pcs Order", v: "¥355~¥644", sub_zh: "单片 ¥71.0~¥128.8", sub_en: "¥71.0~¥128.8 / board", vcls: "danger" }
+    ],
+    rows: [
+      { tag: "FAIL", tcls: "fail", zh: "盘中孔（VIA_IN_PAD_RULE）：4L 检出 2 处信号焊盘盘中孔（R2.2、C1.2），加价 ¥150~¥300 且拦免费券", en: "Via-in-Pad (VIA_IN_PAD_RULE): 2 signal-pad vias on 4L (R2.2, C1.2) -> +¥150~¥300 & blocks free coupon" },
+      { tag: "FAIL", tcls: "fail", zh: "最小钻孔（MIN_DRILL_THRESHOLD）：最小钻孔 0.203 mm / 外径 0.457 mm < 4L 免费门槛 0.30 mm，加价 ¥40~¥120", en: "Min Drill (MIN_DRILL_THRESHOLD): 0.203 mm drill / 0.457 mm OD < 0.30 mm 4L free tier -> +¥40~¥120" },
+      { tag: "SWAP", tcls: "swap", zh: "扩展库换基础库：4 种料可 1:1 替换为立创基础库（R1/R2→C25804、R3→C21190、C1→C14663），立省 ¥60（另可合并 2 组碎片料）", en: "Basic-Part Swaps: 4 extended SKUs swap 1:1 to LCSC Basic (R1/R2→C25804, R3→C21190, C1→C14663) -> save ¥60 (+2 defrag groups)" },
+      { tag: "THT", tcls: "warn", zh: "插件手焊省费：CN1、CN2 打样选「不贴片」自焊可再省 ¥25~¥54", en: "Hand-Solder THT: Self-soldering CN1 & CN2 saves ¥25~¥54 on prototype assembly" }
+    ],
+    summary_zh: "按建议全部消除红线并换基础库后，5 片整单可降至 <strong>¥80~¥110</strong>（单片 <strong>¥16.0~¥22.0</strong>），单次打样立省 <strong>¥275~¥534</strong>。",
+    summary_en: "Applying all ranked fixes drops the 5-board order to <strong>¥80~¥110</strong> (<strong>¥16.0~¥22.0</strong>/board), saving <strong>¥275~¥534</strong> per prototype run.",
+    summaryCls: ""
+  },
+  {
+    id: "fixed",
+    cls: "pass-card",
+    badgeCls: "badge-pass",
+    title_zh: "case2 / fixed_board（优化达标板）",
+    title_en: "case2 / fixed_board (Coupon-Ready)",
+    spec_zh: "55.88 × 35.56 mm · 4L · FR-4 1.6mm · 绿油 · HASL",
+    spec_en: "55.88 × 35.56 mm · 4L · FR-4 1.6mm · Green · HASL",
+    verdict_zh: "PASS · 4L 免费券 (5片 ¥0)",
+    verdict_en: "PASS · 4L Free Coupon (¥0)",
+    metrics: [
+      { k_zh: "5 片裸板估算", k_en: "5-Pcs PCB Fab", v: "¥0", sub_zh: "<=100×100mm 免费券", sub_en: "<=100×100mm free tier", vcls: "ok" },
+      { k_zh: "扩展库换料费", k_en: "Ext. Feeder Fee", v: "¥45", sub_zh: "基础 6 · 扩展 3 (0 冗余)", sub_en: "Basic 6 · Ext 3 (0 swaps)", vcls: "ok" },
+      { k_zh: "5 片整单估算", k_en: "Est. 5-Pcs Order", v: "¥120~¥179", sub_zh: "单片 ¥24.0~¥35.8", sub_en: "¥24.0~¥35.8 / board", vcls: "ok" }
+    ],
+    rows: [
+      { tag: "WARN", tcls: "warn", zh: "盘中孔（VIA_IN_PAD_RULE）：信号焊盘 0 处盘中孔（仅 EPAD 散热盘 1 颗过孔，不触发 VIPPO 强制加价）→ ¥0", en: "Via-in-Pad (VIA_IN_PAD_RULE): 0 signal-pad vias (1 thermal EPAD via only, no mandatory VIPPO fee) -> ¥0" },
+      { tag: "PASS", tcls: "pass", zh: "最小钻孔（MIN_DRILL_THRESHOLD）：最小钻孔 0.307 mm / 外径 0.615 mm >= 0.30 mm（满足 4L 免费门槛）→ ¥0", en: "Min Drill (MIN_DRILL_THRESHOLD): 0.307 mm drill / 0.615 mm OD >= 0.30 mm 4L free tier -> ¥0" },
+      { tag: "PASS", tcls: "pass", zh: "SMT 基础库覆盖：基础库增至 6 种、扩展库减半至 3 种（可替换扩展料 = 0，同值碎片组 = 0）", en: "SMT Basic Coverage: 6 Basic SKUs / 3 Extended SKUs (0 basic swaps remaining, 0 defrag groups)" },
+      { tag: "THT", tcls: "warn", zh: "可选再省：2 种直插端子（CN1、CN2）改自焊，5 片整单可进一步降至 ¥95~¥125（再省 ¥25~¥54）", en: "Optional Extra Saving: Self-soldering CN1 & CN2 lowers 5-board total to ¥95~¥125 (saves ¥25~¥54)" }
+    ],
+    summary_zh: "裸板打样费直接清零 <strong>¥190~¥420 → ¥0</strong>，扩展库换料费减半 <strong>¥90 → ¥45</strong>；支持 <code>--html</code> 一键导出零 CDN 体检单。",
+    summary_en: "Bare PCB cost drops to <strong>¥0</strong> (from <strong>¥190~¥420</strong>) and extended feeder fees halve <strong>¥90 → ¥45</strong>; pass <code>--html</code> for a standalone report.",
+    summaryCls: "neutral"
+  }
+];
+
+const FAB_COST_CMDS = {
+  faulty: "uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html",
+  fixed: "uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board --html out/case2_fixed_cost.html"
+};
+
 let lang = new URLSearchParams(window.location.search).get("lang") === "en" ? "en" : "zh";
 let heroIdx = 0;
 let boardIdx = 0;
 let viewIdx = 0;
 let baSide = "top";
 let baPct = 50;
+let qsClientIdx = 0;
+let qsOs = "win";
+let fcCmdKey = "faulty";
 
 // Lightbox state
 let lbItems = [];
@@ -1557,10 +1928,165 @@ document.getElementById("pour-figure").onclick = () => {
     cap: lang === "zh" ? "ESP32-P4+C6 Media 6L V2 · L1 护栏外层 GND 满铺铜" : "ESP32-P4+C6 Media 6L V2 · L1 Guarded Outer GND Pour"
   }], 0);
 };
+function copyTextSafe(text, btn) {
+  const finish = () => {
+    if (!btn) return;
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.classList.add("copied");
+    btn.textContent = lang === "zh" ? "已复制 ✓" : "Copied ✓";
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.textContent = btn.getAttribute(lang === "zh" ? "data-zh" : "data-en") || orig;
+    }, 1600);
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(finish).catch(() => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+      finish();
+    });
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    document.body.removeChild(ta);
+    finish();
+  }
+}
+
+function renderQuickstart() {
+  const tabs = document.getElementById("qs-tabs");
+  const body = document.getElementById("qs-body");
+  if (!tabs || !body) return;
+
+  tabs.innerHTML = MCP_CLIENTS.map((c, i) =>
+    `<button type="button" role="tab" aria-selected="${i === qsClientIdx ? "true" : "false"}" class="qs-tab${i === qsClientIdx ? " active" : ""}" data-qi="${i}">${esc(c.name)}</button>`
+  ).join("");
+  tabs.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = () => { qsClientIdx = Number(btn.dataset.qi); renderQuickstart(); };
+  });
+
+  const c = MCP_CLIENTS[qsClientIdx];
+  const copyCmdLbl = lang === "zh" ? "复制命令" : "Copy CLI";
+  const copyCfgLbl = lang === "zh" ? "复制配置" : "Copy Config";
+  const targetLbl = lang === "zh" ? "配置文件路径" : "Config Path";
+  const cliHead = lang === "zh" ? "方式一 · 1 行自动写入（先自动备份 .bak）" : "Option 1 · One-Line Auto-Merge (.bak Backup)";
+  const cfgHead = lang === "zh" ? `方式二 · 直接粘贴到 ${c.path}` : `Option 2 · Paste into ${c.path}`;
+
+  body.innerHTML =
+    `<div class="qs-col">` +
+      `<div class="qs-meta-row">` +
+        `<span>${esc(targetLbl)}</span>` +
+        `<span class="qs-path-pill">${esc(c.path)}</span>` +
+        `<span class="qs-fmt-pill">${esc(c.format)}</span>` +
+      `</div>` +
+      `<div class="qs-code-box">` +
+        `<div class="qs-code-head"><span>${esc(cliHead)}</span><button type="button" class="qs-copy-btn" id="qs-copy-cli" data-zh="复制命令" data-en="Copy CLI">${esc(copyCmdLbl)}</button></div>` +
+        `<pre class="qs-code-pre">${esc(c.cli)}</pre>` +
+      `</div>` +
+      `<div class="qs-note">${esc(lang === "zh" ? c.alt_zh : c.alt_en)}</div>` +
+    `</div>` +
+    `<div class="qs-col">` +
+      `<div class="qs-code-box">` +
+        `<div class="qs-code-head"><span>${esc(cfgHead)}</span><button type="button" class="qs-copy-btn" id="qs-copy-cfg" data-zh="复制配置" data-en="Copy Config">${esc(copyCfgLbl)}</button></div>` +
+        `<pre class="qs-code-pre">${esc(c.snippet)}</pre>` +
+      `</div>` +
+    `</div>`;
+
+  document.getElementById("qs-copy-cli").onclick = (e) => copyTextSafe(c.cli, e.currentTarget);
+  document.getElementById("qs-copy-cfg").onclick = (e) => copyTextSafe(c.snippet, e.currentTarget);
+}
+
+function initQuickstartControls() {
+  const skillBtn = document.getElementById("qs-copy-skill");
+  if (skillBtn) {
+    skillBtn.onclick = () => copyTextSafe("npx skills add linxi27667/agent-eda-flow", skillBtn);
+  }
+  const osTabs = document.getElementById("qs-os-tabs");
+  const bootCmd = document.getElementById("qs-boot-cmd");
+  const bootBtn = document.getElementById("qs-copy-boot");
+  if (osTabs && bootCmd) {
+    osTabs.querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => {
+        qsOs = btn.dataset.os;
+        osTabs.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+        bootCmd.textContent = BOOT_SCRIPTS[qsOs];
+      };
+    });
+  }
+  if (bootBtn) {
+    bootBtn.onclick = () => copyTextSafe(BOOT_SCRIPTS[qsOs], bootBtn);
+  }
+}
+
+function renderFabCost() {
+  const grid = document.getElementById("fc-grid");
+  if (!grid) return;
+  grid.innerHTML = FAB_COST_CARDS.map((card) => {
+    const metricsHtml = card.metrics.map((m) =>
+      `<div class="fc-mcell">` +
+        `<div class="fc-mk">${esc(lang === "zh" ? m.k_zh : m.k_en)}</div>` +
+        `<div class="fc-mv${m.vcls ? " " + m.vcls : ""}">${esc(m.v)}</div>` +
+        `<div class="fc-msub">${esc(lang === "zh" ? m.sub_zh : m.sub_en)}</div>` +
+      `</div>`
+    ).join("");
+    const rowsHtml = card.rows.map((r) =>
+      `<div class="fc-row">` +
+        `<span class="fc-tag ${esc(r.tcls)}">${esc(r.tag)}</span>` +
+        `<span>${esc(lang === "zh" ? r.zh : r.en)}</span>` +
+      `</div>`
+    ).join("");
+    return `<article class="fc-card ${esc(card.cls)}">` +
+      `<div class="fc-head">` +
+        `<div>` +
+          `<h3 class="fc-title">${esc(lang === "zh" ? card.title_zh : card.title_en)}</h3>` +
+          `<p class="fc-spec">${esc(lang === "zh" ? card.spec_zh : card.spec_en)}</p>` +
+        `</div>` +
+        `<span class="badge ${esc(card.badgeCls)}">${esc(lang === "zh" ? card.verdict_zh : card.verdict_en)}</span>` +
+      `</div>` +
+      `<div class="fc-metrics">${metricsHtml}</div>` +
+      `<div class="fc-checks">${rowsHtml}</div>` +
+      `<div class="fc-summary${card.summaryCls ? " " + card.summaryCls : ""}">${lang === "zh" ? card.summary_zh : card.summary_en}</div>` +
+    `</article>`;
+  }).join("");
+}
+
+function initFabCostControls() {
+  const tabs = document.getElementById("fc-cmd-tabs");
+  const pre = document.getElementById("fc-cli-pre");
+  const copyBtn = document.getElementById("fc-copy-cli");
+  if (tabs && pre) {
+    tabs.querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => {
+        fcCmdKey = btn.dataset.fc;
+        tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+        pre.textContent = FAB_COST_CMDS[fcCmdKey];
+      };
+    });
+  }
+  if (copyBtn) {
+    copyBtn.onclick = () => copyTextSafe(FAB_COST_CMDS[fcCmdKey], copyBtn);
+  }
+}
+
 document.getElementById("lang-toggle").onclick = () => {
   lang = lang === "zh" ? "en" : "zh";
   applyStaticLang();
   renderHeroCard();
+  renderQuickstart();
+  renderFabCost();
   renderWorkbench();
   renderSchematics();
   if (window.AgentEdaPcbViewer) window.AgentEdaPcbViewer.setLang(lang);
@@ -1568,6 +2094,10 @@ document.getElementById("lang-toggle").onclick = () => {
 
 applyStaticLang();
 renderHeroCard();
+renderQuickstart();
+initQuickstartControls();
+renderFabCost();
+initFabCostControls();
 initSplitCurtain();
 renderWorkbench();
 renderSchematics();

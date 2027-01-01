@@ -9,7 +9,7 @@
 [![Live Showcase](https://img.shields.io/badge/Live_Showcase-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-735_Passed_Dual--OS-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-748_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [**Judges 3-Min Guide (CN)**](docs/JUDGES_GUIDE.md) · [**Live Interactive Showcase**](https://linxi27667.github.io/agent-eda-flow/) · [**Download `.eext v4.0.0`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**Acceptance Table**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**中文文档**](README.md)
@@ -55,13 +55,23 @@ All **12 legacy black-box auto-placers/auto-routers were physically removed in `
   # Windows one-line setup (uv preferred, pip fallback)
   irm https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.ps1 | iex
   ```
-- **Path C — 2-Second 4-Board Offline Verification Suite**:
+  Or use the built-in **30-second 5-client configurator** (`claude | cursor | codex | antigravity | windsurf | all`, keeping all 47 MCP tools strictly frozen):
+  ```bash
+  uv run agent-eda init-mcp --client all            # env doctor + zero-write JSON/TOML preview
+  uv run agent-eda init-mcp --client cursor --apply # atomic merge with automatic .bak backup
+  ```
+- **Path C — 2-Second 4-Board Verification Suite & 10-Second Free-Fab Cost Guard**:
   ```bash
   git clone https://github.com/linxi27667/agent-eda-flow.git && cd agent-eda-flow
   uv sync --extra dev
   uv run python scripts/run_competition_cases.py --out-dir out/competition_demo
   uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/board_eprj3 --benchmark-mutations
+
+  # 10s JLCPCB free-coupon & SMT basic-part savings comparison (zero-CDN HTML report)
+  uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
+  uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board  --html out/case2_fixed_cost.html
   ```
+  `fab-cost` flags `faulty_board` as **`FAIL`** (2 signal via-in-pads + `0.203mm` drill + 4 basic swaps, 5-board order **`¥355~¥644 → ¥80~¥110`**) vs `fixed_board` as **`PASS`** (**`4L free coupon, 5 pcs ¥0`**, order `¥120~¥179`).
 
 ### Copy-Paste Prompts for Your AI Agent
 
@@ -73,12 +83,12 @@ All **12 legacy black-box auto-placers/auto-routers were physically removed in `
 > 3. Follow 70% placement / 30% routing and the two-stage silkscreen flow using the 19-mode pcb-ruler + draw-pcb — never call legacy auto-routers.
 > ```
 
-> **Prompt 2 · Pre-Tapeout Hard Audit & BOM Savings Report**
+> **Prompt 2 · Pre-Tapeout Hard Audit & Free-Fab / BOM Savings Report**
 > ```text
 > Use agent-eda-flow to run a strict pre-tapeout review on <PROJECT_PATH>:
-> 1. Run review, bom-optimize, pi-audit, pcb-audit --strict-3d, and tapeout-signoff.
-> 2. Report tri-state verdicts (PASS/FAIL/UNMEASURED), exact error coordinates, 3D model coverage, LCSC basic-part fee savings, and standalone silk/solderability risks.
-> 3. Mark any unexecuted check UNMEASURED (never fabricate DRC results) and rank minimal fix patches by severity.
+> 1. Run review, fab-cost, bom-optimize, pi-audit, pcb-audit --strict-3d, and tapeout-signoff.
+> 2. Report tri-state verdicts (PASS/FAIL/UNMEASURED), exact error coordinates, JLCPCB free-coupon redlines (size/VIPPO/min drill), 3D model coverage, LCSC basic-part fee savings, and standalone silk/solderability risks.
+> 3. Mark any unexecuted check UNMEASURED (never fabricate DRC results) and rank minimal fix patches by severity and cost savings.
 > ```
 
 ---
@@ -120,7 +130,7 @@ flowchart TD
 ```
 
 <details>
-<summary><b>Expand: Wave 7.5 → 7.8 Engineering Milestones & Candis Red-Copper Standard</b></summary>
+<summary><b>Expand: Wave 7.5 → 7.9 Engineering Milestones & Candis Red-Copper Standard</b></summary>
 
 <br>
 
@@ -132,6 +142,7 @@ flowchart TD
 | **`Wave 7.6.1`** (`bb43ad1`) | Dual-side per-pad OBB **`solderability_pad_clearance`** (cross-side `L12` TH ↔ opposite SMD `<6.0 mil` error; exempts ±135° RF Y-switch shared pads) and **`tall_connector_solder_shadow`** (`<8.0 mil` warning). | **9/9 golden boards `delta = +0` zero regression** vs `58d0394` (`sp=0E`, `sh=0`). |
 | **`Wave 7.7`** (`48623eb`) | **100% passive 3D standardization, `P26`, standalone `STRING` `S4` gate, white-box anti-sticking, two-stage silkscreen flow & `Candis` pure red-copper palette**: `passive-3d.js` binds 13 verified official 3D models (`0201–1206` R/C & `L0201/L0402/L0603`), `--live` prefers `SYS_LIB` passive hydration; new **`P26_PART_STANDARDIZATION_AND_3D`** (`--strict-3d`, BOM fragmentation, `$1N*`/`$2N*` power/switch nets); `S4` audits standalone `STRING` silkscreen (`layer_id in {3,4}`); `P21` flags white-box sticking (`<2.0 mil`). | 5/5 complete golden boards **`100.0%` 3D**; native `V4.1.128` WebGPU confirms **`8/8` `0402/0603/0805` solids**; `eprj3 153/153 + 90/90`. |
 | **`Wave 7.8`** | **Clean-room synthesis inspired by official `easyeda-enhanced-pcb-skill` / `easyeda-enhanced-schematic-skill` (zero black-box · 47 MCP frozen · `pcb-ruler` 14→19 modes)**: `hs_diff_geometry.py`, `fanout_channel_gate.py`, `corridor_power_audit.py`, `sch_links_guard.py`. | `ruff 0`, `MCP=47`, AST zero-black-box, `+66` new tests passing. |
+| **`Wave 7.9`** | **JLCPCB Free-Fab & SMT Cost Guard, 5-Client 30s MCP Quickstart & Portable Distribution**: `fab_cost_audit.py` (`agent-eda fab-cost` with zero-CDN HTML report), `mcp_quickstart.py` (`agent-eda init-mcp` env doctor + `.bak` atomic merge across Claude/Cursor/Codex/Antigravity/Windsurf), root `SKILL.md`, `docs/JUDGES_GUIDE.md`, and `packaging/` portable bundle. | `faulty_board FAIL ¥355~644→¥80~110` vs `fixed_board PASS 5 pcs ¥0`; `MCP=47/47/47` strictly frozen; zero-CDN UI gate `0` violations. |
 
 **`Candis-ESP32S31` Pure Red-Copper Dual-Color Palette**: Keep `GND` and power `FILL` copper native red (`specialColor = null`); highlight ONLY HS diff pairs (`#00FF00`) and `50Ω` RF traces (`#FFFF00`).
 
@@ -158,10 +169,12 @@ uv run agent-eda signal   --path out/manual_link --pin R1.2
 uv run agent-eda draw-pcb --path examples/case1-555-typec-breath-led/board_eprj3 --patch examples/case1-555-typec-breath-led/patch_demo.json --out out/case1_authored
 uv run python scripts/run_competition_cases.py --out-dir out/competition_demo
 uv run agent-eda review   --path examples/case2-4layer-mcu-emc-audit/faulty_board --out-dir out/case2_faulty
+uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
 uv run agent-eda client-verify --path out/manual_link_pcb --pcb-drc --export-fab out/fab
 uv run agent-eda tapeout-signoff --path examples/case2-4layer-mcu-emc-audit/fixed_board --benchmark-mutations
 
-# MCP Server (47 tools), Schema validation & Companion Extension (.eext v4.0.0)
+# 30s MCP Quickstart, MCP Server (47 tools), Schema validation & Companion Extension (.eext v4.0.0)
+uv run agent-eda init-mcp --client all
 uv run python evals/multi_model_bench.py --mode validate-schemas
 uv run python evals/multi_model_bench.py --mode deterministic-mcp
 uv run python scripts/build_extension.py
@@ -170,16 +183,16 @@ uv run agent-eda mcp
 
 </details>
 
-## Testing & Verification (`Wave 7.8`)
+## Testing & Verification (`v4.0.0` · Wave 7.9)
 
 ```bash
 (cd vendor/easyeda-eprj3 && npm test)
-uv run ruff check src tests evals scripts
+uv run ruff check src tests evals scripts packaging/pyinstaller_entry.py
 uv run pytest -v
 ```
 
-- `ruff check src tests evals scripts`: **`All checks passed!`**
-- `pytest -q` (dual-OS GitHub Actions CI **`52969559788`**): **`735 passed, 7 skipped, 0 failed`** (`742` total)
+- `ruff check src tests evals scripts packaging/pyinstaller_entry.py`: **`All checks passed!`**
+- `pytest -q`: **`748 passed, 2 skipped, 0 failed`** (`750` total; dual-OS GitHub Actions CI)
 - `vendor/easyeda-eprj3`: `smoke.js` **`153/153`**, `dfm.js` **`90/90`** ([`vendor/easyeda-eprj3`](vendor/easyeda-eprj3))
 - `validate-schemas`: **`47/47/47` · `0` violations**; `deterministic-mcp`: **`6/6 PASS`** (`47` tools)
 - Golden calibration: 5/5 complete golden boards **`100.0%` 3D**, `+0` new white-box errors across 9/9 boards, native `V4.1.128` 3D **`8/8` `0402/0603/0805` solids**

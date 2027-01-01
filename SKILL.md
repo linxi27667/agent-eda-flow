@@ -5,7 +5,7 @@ version: 4.0.0
 license: MIT
 ---
 
-# AgentEDA-Flow (`v4.0.0` · Wave 7.8)
+# AgentEDA-Flow (`v4.0.0`)
 
 **Zero-Black-Box Agent-Authored EDA Base, Physical Verification MCP Platform & Companion Extension for EasyEDA Pro (`.eprj3` / `.epro2`).**
 
@@ -31,6 +31,7 @@ irm https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/set
 curl -fsSL https://raw.githubusercontent.com/linxi27667/agent-eda-flow/main/scripts/setup.sh | bash
 ```
 
+- **5-Client 30-Second MCP Quickstart**: After installing, run `agent-eda init-mcp --client all` to preview copy-paste JSON/TOML snippets for Claude Code, Cursor, Codex CLI, Antigravity, and Windsurf (or `agent-eda init-mcp --client <name> --apply` to atomically merge with automatic `.bak` backup).
 - **Zero-Python Companion Extension (`.eext v4.0.0`)**: Download [`agent-eda-flow-companion-4.0.0.eext`](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) and import in EasyEDA Pro (`高级(A) → 扩展管理器(E) → 导入`).
 - **Full Chinese Redline Playbook**: [`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)
 - **Short Authoring Guide**: [`docs/AGENT_DRAWING.md`](docs/AGENT_DRAWING.md)
@@ -47,7 +48,9 @@ Start every session with `agent-eda roadmap --path <PROJ>` (or MCP `eda_get_road
 | **Phase 0 · Prep & Facts** | `roadmap`, `detect`, `parts`, `lcsc-pins`, `impedance`, `signal` (`eda_signal`) | Freeze 5-table spec, hydrate authentic LCSC / `SYS_LIB` pins (no fabricated `C99*`), compute 22 JLCPCB stackup impedances (`±0.2 mil` vs Si9000), trace nets & branches |
 | **Phase 1 · Schematic** | `sch-compose` (`eda_sch_compose`), `draw-sch` (`eda_draw_sch`), `pinmux-check`, `physics`, `sch-audit`, `client-verify --doc sch` | Compact Chinese `carbon-a4` bento frames (`SHORT_DASH`, 10-unit gaps), declarative `links`, cross-module net labels, OPC cross-sheet only; pass `ERC 0/0`, `G_SCH1..19` (`--strict-opc --strict-visual --strict-craftsmanship`), native `sch-drc 0/0/0` |
 | **Phase 2–4 · PCB Authoring** | `pcb-ruler` (`eda_pcb_ruler`, 19 modes), `draw-pcb` (`eda_draw_pcb`), `pcb-inspect` | **70% placement / 30% routing (IPC-7351)** & **Two-Stage Silkscreen (Stage A Place → Stage B Route & Pour → Stage C Silk)**; 19 deterministic ruler modes (`place_array`, `place_relative`, `via_pockets`, `qfn_escape`, `diff_pair`, `diff_bundle`, `bga_fanout`, `corridor`, `bus_river`, `power_fanout`, `via_fence`, `prune_redundant`, `gloss`, `bundle_inspect`, plus Wave 7.8 `rounded45_pair`, `round_tune`, `check_channels`, `near_fanout`, `return_stitch`); `outer_layer_gnd_pour: "guarded"`; Candis pure red-copper palette (`GND`/`FILL` `specialColor: null`, HS diff `#00FF00`, `50Ω` RF `#FFFF00`) |
-| **Phase 5 · Iron Gate Sign-Off** | `pcb-audit`, `signoff`, `client-verify --pcb-drc --export-fab`, `tapeout-signoff`, `diff`, `ibom`, `handoff` | `P1..P26` (`--strict-3d` 100% 3D models, BOM uniformity, standalone `STRING` `S4`, white-box anti-sticking, dual-side `solderability_pad_clearance` & `tall_connector_solder_shadow`), Wave 7.8 1:1 native clearance parity (`11.8 mil` outline & `PROHIBIT`), Shapely RS-274X real-copper LVS & return-corridor projection, WebGPU 4-angle 3D `VERIFIED`, native `pcb-drc = 0`, tri-state verdict `PASS/FAIL/UNMEASURED` (`0/1/2`), C11 `board_pins.h` |
+| **Phase 5 · Iron Gate Sign-Off** | `pcb-audit`, `fab-cost`, `signoff`, `client-verify --pcb-drc --export-fab`, `tapeout-signoff`, `diff`, `ibom`, `handoff` | `P1..P26` (`--strict-3d` 100% 3D models, BOM uniformity, standalone `STRING` `S4`, white-box anti-sticking, dual-side `solderability_pad_clearance` & `tall_connector_solder_shadow`), JLCPCB free-fab & SMT cost guard (`fab-cost`), 1:1 native clearance parity (`11.8 mil` outline & `PROHIBIT`), Shapely RS-274X real-copper LVS & return-corridor projection, WebGPU 4-angle 3D `VERIFIED`, native `pcb-drc = 0`, tri-state verdict `PASS/FAIL/UNMEASURED` (`0/1/2`), C11 `board_pins.h` |
+
+> **Pre-Tapeout Cost Self-Check (`fab-cost`)**: Before placing a fab/SMT order, run `agent-eda fab-cost --path <PROJ> --html out/fab_cost.html` to verify JLCPCB 2L/4L/6L free-coupon redlines (size, VIPPO, min drill), swap ¥15/SKU LCSC extended parts to basic parts, and export a zero-CDN cost-savings report.
 
 ### Four Non-Negotiable Bottom Lines
 1. **No Black-Box Auto-Design**: Agent owns every coordinate, orientation, escape, layer transition, and pour polygon. Observe the **3-round `<1%` plateau stop-loss rule** — pause, freeze the best copy, and diagnose physical bottlenecks instead of thrashing.
