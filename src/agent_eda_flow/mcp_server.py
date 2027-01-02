@@ -37,6 +37,7 @@ from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from .parts_catalog import resolve_part_by_lcsc_or_id
 from .pcb_audit import audit_pcb_file
 from .physics_solver import solve_schematic_physics
+from .plugins import get_registry as get_plugin_registry
 from .review_runner import run_one_shot_review
 from .sch_builder import build_schematic_from_spec, patch_schematic_project
 from .sch_engine import (
@@ -440,6 +441,11 @@ TOOLS: list[dict[str, Any]] = [
                 "sweep_corners": {"type": "boolean"},
                 "ngspice_bin": {"type": "string"},
                 "report_md_out": {"type": "string"},
+                "auto_sim": {"type": "boolean", "description": "When true, runs the hot-pluggable Wave 8.0 auto-subcircuit simulation & electrical audit suite (sim plugin) with optional real ngspice waveforms and zero-CDN HTML report"},
+                "sim_mode": {"type": "string", "enum": ["auto", "spice", "analytical"]},
+                "html_out": {"type": "string", "description": "Optional output path for zero-CDN SVG waveform HTML report when auto_sim=true"},
+                "out_dir": {"type": "string", "description": "Optional output directory for .cir decks and JSON when auto_sim=true"},
+                "max_blocks": {"type": "integer", "description": "Max auto-discovered subcircuits when auto_sim=true (default 8)"},
             },
             "required": ["project_path"],
         },
@@ -528,6 +534,8 @@ TOOLS: list[dict[str, Any]] = [
                 "release_check": {"type":"boolean","default":False},
                 "reference_gerber": {"type":"string", "description":"Independent ZIP/directory for visual comparison only, requires report_md_out"},
                 "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to apply explicit fabrication DRC rules"},
+                "with_plugins": {"type": "array", "items": {"type": "string"}, "description": "Optional hot-plug module names to run during signoff (e.g. ['sim', 'fab-cost', 'mcu-pinmux'])"},
+                "without_plugins": {"type": "array", "items": {"type": "string"}, "description": "Optional hot-plug module names to skip during signoff"},
             },
             "required": ["project_path"],
         },
@@ -608,6 +616,14 @@ TOOLS: list[dict[str, Any]] = [
                 "fab_dir": {"type": "string"},
                 "run_dir": {"type": "string", "description": "Optional R5 out-of-tree orchestration run directory to inspect scope, next_step, blockers, and resume_point."},
                 "quality_gate": {"type": "boolean", "description": "Audit the datasheet, schematic, PCB and silk gate; includes legacy inspection."},
+                "plugin_action": {"type": "string", "enum": ["list", "enable", "disable", "doctor", "run", "pipeline", "scaffold"], "description": "Optional Wave 8.0 hot-pluggable module bus action (preserves 47-tool MCP surface with zero bloat)"},
+                "plugin_name": {"type": "string", "description": "Target plugin slug for enable/disable/run/scaffold"},
+                "plugin_scope": {"type": "string", "enum": ["project", "user"]},
+                "plugin_stage": {"type": "string", "description": "Stage filter for plugin run/pipeline (default: audit)"},
+                "with_plugins": {"type": "array", "items": {"type": "string"}},
+                "without_plugins": {"type": "array", "items": {"type": "string"}},
+                "plugin_params": {"type": "object"},
+                "target_dir": {"type": "string", "description": "Destination dir for plugin_action='scaffold'"},
             },
             "required": ["project_path"],
         },
@@ -1056,6 +1072,25 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             out_pi["pcb_power_integrity"] = audit_pcb_power_integrity(pcb, cu_oz=float(args.get("cu_oz", 1.0)))
         return out_pi
     if name == "eda_export_spice":
+        if args.get("auto_sim"):
+            proj_p = Path(args["project_path"])
+            reg = get_plugin_registry(project_dir=proj_p)
+            sim_params = {
+                "mode": str(args.get("sim_mode", "auto")),
+                "focus_net": args.get("focus_net"),
+                "html_out": args.get("html_out"),
+                "ngspice_bin": args.get("ngspice_bin"),
+                "max_blocks": int(args.get("max_blocks", 8)),
+            }
+            return reg.run_plugin(
+                "sim",
+                proj_p,
+                params=sim_params,
+                stage="audit",
+                out_dir=Path(args["out_dir"]) if args.get("out_dir") else None,
+                force_enable=True,
+                project_dir=proj_p,
+            ).to_dict()
         enet = _load_any_netlist(args["project_path"])
         return run_spice_verification(
             enet,
@@ -1133,6 +1168,18 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             report_md_out=Path(args["report_md_out"]) if args.get("report_md_out") else None,
             board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
         )
+        if args.get("with_plugins") or args.get("without_plugins"):
+            wp = [str(x).strip() for x in (args.get("with_plugins") or []) if str(x).strip()] or None
+            wop = [str(x).strip() for x in (args.get("without_plugins") or []) if str(x).strip()] or None
+            plg_res = get_plugin_registry(project_dir=proj_p).run_pipeline(
+                proj_p,
+                stage="signoff",
+                with_plugins=wp,
+                without_plugins=wop,
+            )
+            result["plugins"] = plg_res
+            if int(result.get("exit_code", 0)) == 0 and int(plg_res.get("exit_code", 0)) != 0:
+                result["exit_code"] = int(plg_res["exit_code"])
         if result.get("report_json") and args.get("compact", True):
             from .evidence import compact_report
             return compact_report(result)
@@ -1194,6 +1241,52 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             copy_copper=bool(args.get("copy_copper", True)),
         )
     if name == "eda_workflow_check":
+        if args.get("plugin_action"):
+            act = str(args["plugin_action"])
+            proj_p = Path(args["project_path"])
+            reg = get_plugin_registry(project_dir=proj_p)
+            wp = [str(x).strip() for x in (args.get("with_plugins") or []) if str(x).strip()] or None
+            wop = [str(x).strip() for x in (args.get("without_plugins") or []) if str(x).strip()] or None
+            pparams = dict(args.get("plugin_params") or {}) if isinstance(args.get("plugin_params"), dict) else {}
+            if act == "list":
+                rows = reg.list_plugins(project_dir=proj_p, with_plugins=wp, without_plugins=wop)
+                return {"ok": True, "count": len(rows), "plugins": rows}
+            if act in {"enable", "disable"}:
+                if not args.get("plugin_name"):
+                    raise ValueError(f"plugin_action='{act}' requires plugin_name")
+                return reg.set_enabled(
+                    str(args["plugin_name"]),
+                    act == "enable",
+                    project_dir=proj_p,
+                    scope=str(args.get("plugin_scope", "project")),
+                )
+            if act == "doctor":
+                return reg.doctor(project_dir=proj_p)
+            if act == "run":
+                if not args.get("plugin_name"):
+                    raise ValueError("plugin_action='run' requires plugin_name")
+                return reg.run_plugin(
+                    str(args["plugin_name"]),
+                    proj_p,
+                    params=pparams,
+                    stage=str(args.get("plugin_stage", "audit")),
+                    force_enable=True,
+                    project_dir=proj_p,
+                ).to_dict()
+            if act == "pipeline":
+                return reg.run_pipeline(
+                    proj_p,
+                    stage=str(args.get("plugin_stage", "audit")),
+                    with_plugins=wp,
+                    without_plugins=wop,
+                    params=pparams,
+                )
+            if act == "scaffold":
+                if not args.get("plugin_name"):
+                    raise ValueError("plugin_action='scaffold' requires plugin_name")
+                tdir = Path(str(args.get("target_dir") or (proj_p / ".agent-eda" / "plugins")))
+                return reg.scaffold_plugin(str(args["plugin_name"]), tdir)
+            raise ValueError(f"Unknown plugin_action: {act}")
         if args.get("quality_gate"):
             from .quality_gate import audit_project_quality
 

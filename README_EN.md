@@ -9,7 +9,7 @@
 [![Live Showcase](https://img.shields.io/badge/Live_Showcase-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-748_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-776_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [**Judges 3-Min Guide (CN)**](docs/JUDGES_GUIDE.md) · [**Live Interactive Showcase**](https://linxi27667.github.io/agent-eda-flow/) · [**Download `.eext v4.0.0`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**Acceptance Table**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**中文文档**](README.md)
@@ -70,8 +70,14 @@ All **12 legacy black-box auto-placers/auto-routers were physically removed in `
   # 10s JLCPCB free-coupon & SMT basic-part savings comparison (zero-CDN HTML report)
   uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
   uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board  --html out/case2_fixed_cost.html
+
+  # Wave 8.0 hot-pluggable optional modules & toggleable ngspice simulation (47 MCP tools preserved)
+  uv run agent-eda plugin list
+  uv run agent-eda plugin enable sim
+  uv run agent-eda sim examples/case1-555-typec-breath-led/board_eprj3 --html out/sim.html
+  uv run agent-eda plugin scaffold my-check --target-dir .agent-eda/plugins
   ```
-  `fab-cost` flags `faulty_board` as **`FAIL`** (2 signal via-in-pads + `0.203mm` drill + 4 basic swaps, 5-board order **`¥355~¥644 → ¥80~¥110`**) vs `fixed_board` as **`PASS`** (**`4L free coupon, 5 pcs ¥0`**, order `¥120~¥179`).
+  `fab-cost` flags `faulty_board` as **`FAIL`** (2 signal via-in-pads + `0.203mm` drill + 4 basic swaps, 5-board order **`¥355~¥644 → ¥80~¥110`**) vs `fixed_board` as **`PASS`** (**`4L free coupon, 5 pcs ¥0`**, order `¥120~¥179`). See [**Wave 8.0 Hot-Pluggable Modules & Optional Sim Guide**](docs/HOTPLUG_PLUGINS.md) for drop-in `.py` plugin authoring, per-call `--with-plugins` overrides, and real `ngspice` waveform verification.
 
 ### Copy-Paste Prompts for Your AI Agent
 

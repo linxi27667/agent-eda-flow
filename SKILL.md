@@ -51,6 +51,10 @@ Start every session with `agent-eda roadmap --path <PROJ>` (or MCP `eda_get_road
 | **Phase 5 · Iron Gate Sign-Off** | `pcb-audit`, `fab-cost`, `signoff`, `client-verify --pcb-drc --export-fab`, `tapeout-signoff`, `diff`, `ibom`, `handoff` | `P1..P26` (`--strict-3d` 100% 3D models, BOM uniformity, standalone `STRING` `S4`, white-box anti-sticking, dual-side `solderability_pad_clearance` & `tall_connector_solder_shadow`), JLCPCB free-fab & SMT cost guard (`fab-cost`), 1:1 native clearance parity (`11.8 mil` outline & `PROHIBIT`), Shapely RS-274X real-copper LVS & return-corridor projection, WebGPU 4-angle 3D `VERIFIED`, native `pcb-drc = 0`, tri-state verdict `PASS/FAIL/UNMEASURED` (`0/1/2`), C11 `board_pins.h` |
 
 > **Pre-Tapeout Cost Self-Check (`fab-cost`)**: Before placing a fab/SMT order, run `agent-eda fab-cost --path <PROJ> --html out/fab_cost.html` to verify JLCPCB 2L/4L/6L free-coupon redlines (size, VIPPO, min drill), swap ¥15/SKU LCSC extended parts to basic parts, and export a zero-CDN cost-savings report.
+>
+> **Wave 8.0 Hot-Pluggable Optional Modules (`plugin` / `sim`)**: Keep core drafting fast while hot-toggling optional capabilities (`sim`, `fab-cost`, `mcu-pinmux`, `eco-diff`, `sipi-thermal`, or custom drop-in `.py` modules in `.agent-eda/plugins/`) with zero core edits — see [`docs/HOTPLUG_PLUGINS.md`](docs/HOTPLUG_PLUGINS.md):
+> - `agent-eda plugin list / enable sim / disable sim / doctor / scaffold <name>` (or MCP `eda_workflow_check` with `plugin_action=...`, preserving the frozen `47` MCP surface);
+> - `agent-eda sim <PROJ> --mode auto --html out/sim_report.html` (auto-discovers dividers/RC filters/LED branches, runs real `ngspice` `.op`/`.tran`/`.ac` sweeps when installed, and reports honest `UNMEASURED` exit `2` when absent).
 
 ### Four Non-Negotiable Bottom Lines
 1. **No Black-Box Auto-Design**: Agent owns every coordinate, orientation, escape, layer transition, and pour polygon. Observe the **3-round `<1%` plateau stop-loss rule** — pause, freeze the best copy, and diagnose physical bottlenecks instead of thrashing.

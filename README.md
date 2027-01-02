@@ -9,7 +9,7 @@
 [![Live Showcase](https://img.shields.io/badge/在线交互展台-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-748_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-776_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md) · [**在线交互展台（多层走线 + 3D 滑块）**](https://linxi27667.github.io/agent-eda-flow/) · [**下载 `.eext v4.0.0` 伴生扩展**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**立项目标验收表**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**English**](README_EN.md)
@@ -78,8 +78,14 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 # 10 秒对比嘉立创免费打样券红线 + SMT 基础库换料省费（输出零 CDN HTML 报告）
 uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/faulty_board --html out/case2_faulty_cost.html
 uv run agent-eda fab-cost --path examples/case2-4layer-mcu-emc-audit/fixed_board  --html out/case2_fixed_cost.html
+
+# Wave 8.0 热拔插可选能力总线 & 可选电路仿真（默认按需开关，不膨胀 47 MCP）
+uv run agent-eda plugin list                                                      # 查看 5 大内置 + 外部热插拔模块状态
+uv run agent-eda plugin enable sim                                                # 按需开启可选 SPICE 仿真模块（或 disable 关闭）
+uv run agent-eda sim examples/case1-555-typec-breath-led/board_eprj3 --html out/sim.html  # 自动抽子电路 + 真 ngspice 波形 SVG 报告
+uv run agent-eda plugin scaffold my-check --target-dir .agent-eda/plugins         # 1 秒生成自定义热插拔模块 + 单测，即写即跑
 ```
-运行后终端末行输出 `"all_cases_verified": true`；`fab-cost` 实测可将 `faulty_board`（`FAIL`：2 处 4L 信号盘中孔 + `0.203mm` 小孔 + 4 种扩展料换基础库，5 片整单 `¥355~¥644 → 优化 ¥80~¥110`）与 `fixed_board`（**`PASS · 4L 免费券 5片 ¥0`**）一目了然对比呈现。完整评委验收命令与预期断言见 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md)。
+运行后终端末行输出 `"all_cases_verified": true`；`fab-cost` 实测可将 `faulty_board`（`FAIL`：2 处 4L 信号盘中孔 + `0.203mm` 小孔 + 4 种扩展料换基础库，5 片整单 `¥355~¥644 → 优化 ¥80~¥110`）与 `fixed_board`（**`PASS · 4L 免费券 5片 ¥0`**）一目了然对比呈现。热拔插总线与可选仿真架构详见 [**Wave 8.0 热拔插模块与可选仿真指南**](docs/HOTPLUG_PLUGINS.md)；完整评委验收命令与预期断言见 [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md)。
 
 ### 收藏即用：直接复制发给 AI 的 2 段实战提示词
 

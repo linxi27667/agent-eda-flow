@@ -56,6 +56,7 @@ from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from .parts_catalog import resolve_part_by_lcsc_or_id
 from .pcb_audit import audit_pcb_file
 from .physics_solver import solve_schematic_physics
+from .plugins import get_registry as get_plugin_registry
 from .review_runner import run_one_shot_review
 from .sch_builder import build_schematic_from_spec, patch_schematic_project
 from .sch_engine import (
@@ -473,6 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--report-md", default=None, help="Write sign-off card plus full .md.json evidence (offline only)")
     p_tp.add_argument("--compact", action="store_true", help="Summarize after saving full --report-md evidence")
     p_tp.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional board-plan JSON path whose fabrication DRC rules apply")
+    p_tp.add_argument("--with-plugins", default=None, help="Comma-separated optional hot-plug modules to run during signoff (e.g. sim,fab-cost,mcu-pinmux)")
+    p_tp.add_argument("--without-plugins", default=None, help="Comma-separated hot-plug modules to skip during signoff")
     p_tp.add_argument("--json", action="store_true")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
@@ -663,6 +666,75 @@ def main(argv: list[str] | None = None) -> int:
     p_fc.add_argument("--blind-buried", action="store_true", help="Explicitly declare blind/buried vias")
     p_fc.add_argument("--html", default=None, help="Optional output path for zero-CDN Swiss Engineering HTML cost audit report")
     p_fc.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_plg = sub.add_parser(
+        "plugin",
+        help="[RECOMMENDED] Hot-pluggable optional capability bus (list/enable/disable/doctor/run/pipeline/scaffold — toggle sim, fab-cost, mcu-pinmux, eco-diff, sipi-thermal or drop-in .py modules without touching core)",
+    )
+    plg_sub = p_plg.add_subparsers(dest="plugin_action", required=True)
+
+    plg_ls = plg_sub.add_parser("list", help="List built-in & drop-in hot-plug modules with effective enabled state")
+    plg_ls.add_argument("--project", default=None, help="Optional project directory for project-local config & drop-in plugins")
+    plg_ls.add_argument("--with-plugins", default=None, help="Comma-separated plugins to preview as enabled")
+    plg_ls.add_argument("--without-plugins", default=None, help="Comma-separated plugins to preview as disabled")
+    plg_ls.add_argument("--json", action="store_true")
+
+    plg_en = plg_sub.add_parser("enable", help="Enable a hot-plug module in project or user config")
+    plg_en.add_argument("name", help="Plugin name (e.g. sim, eco-diff, sipi-thermal)")
+    plg_en.add_argument("--project", default=None, help="Project directory (defaults to CWD for --scope project)")
+    plg_en.add_argument("--scope", choices=["project", "user"], default="project")
+    plg_en.add_argument("--json", action="store_true")
+
+    plg_dis = plg_sub.add_parser("disable", help="Disable a hot-plug module in project or user config")
+    plg_dis.add_argument("name", help="Plugin name (e.g. sim, fab-cost)")
+    plg_dis.add_argument("--project", default=None, help="Project directory (defaults to CWD for --scope project)")
+    plg_dis.add_argument("--scope", choices=["project", "user"], default="project")
+    plg_dis.add_argument("--json", action="store_true")
+
+    plg_doc = plg_sub.add_parser("doctor", help="Check environment health, external solvers (ngspice), drop-in dirs & load errors")
+    plg_doc.add_argument("--project", default=None, help="Optional project directory")
+    plg_doc.add_argument("--json", action="store_true")
+
+    plg_run = plg_sub.add_parser("run", help="Run a single hot-plug module on a project (.eprj3/.epro2/.enet)")
+    plg_run.add_argument("name", help="Plugin name (e.g. sim, fab-cost, mcu-pinmux, eco-diff, sipi-thermal, or drop-in slug)")
+    plg_run.add_argument("project_path", help="Path to .eprj3 folder, .epro2 archive, or .enet netlist")
+    plg_run.add_argument("--stage", default="audit", help="Pipeline stage context (default: audit)")
+    plg_run.add_argument("--param", action="append", default=[], help="Key=value parameter (repeatable, e.g. --param mode=auto --param html_out=sim.html)")
+    plg_run.add_argument("--out-dir", default=None, help="Optional output directory for plugin artifacts")
+    plg_run.add_argument("--no-force", action="store_true", help="Return UNMEASURED if the plugin is disabled instead of forcing execution")
+    plg_run.add_argument("--json", action="store_true")
+
+    plg_pipe = plg_sub.add_parser("pipeline", help="Run all effectively enabled hot-plug modules for a stage")
+    plg_pipe.add_argument("project_path", help="Path to .eprj3 folder, .epro2 archive, or .enet netlist")
+    plg_pipe.add_argument("--stage", default="audit", help="Target stage (schematic/pcb/signoff/audit/review; default: audit)")
+    plg_pipe.add_argument("--with-plugins", default=None, help="Comma-separated plugins to force-enable for this run")
+    plg_pipe.add_argument("--without-plugins", default=None, help="Comma-separated plugins to skip for this run")
+    plg_pipe.add_argument("--param", action="append", default=[], help="Shared key=value parameter (repeatable)")
+    plg_pipe.add_argument("--out-dir", default=None, help="Optional output directory for artifacts")
+    plg_pipe.add_argument("--json", action="store_true")
+
+    plg_scf = plg_sub.add_parser("scaffold", help="Generate a ready-to-run hot-pluggable drop-in plugin + pytest in one command")
+    plg_scf.add_argument("name", help="New plugin slug (e.g. thermal-guard)")
+    plg_scf.add_argument("--target-dir", default=".agent-eda/plugins", help="Destination directory (default: .agent-eda/plugins)")
+    plg_scf.add_argument("--title", default=None, help="Optional human-readable title")
+    plg_scf.add_argument("--category", default="custom", help="Category (simulation/manufacturing/firmware/review/physics/custom)")
+    plg_scf.add_argument("--no-test", action="store_true", help="Do not generate companion pytest file")
+    plg_scf.add_argument("--json", action="store_true")
+
+    p_sim = sub.add_parser(
+        "sim",
+        help="[RECOMMENDED] Optional hot-pluggable circuit simulation & electrical audit (auto subcircuit discovery + real ngspice .op/.tran/.ac + zero-CDN SVG waveform HTML; PASS 0 / FAIL 1 / UNMEASURED 2)",
+    )
+    p_sim.add_argument("input_path", nargs="?", default=None, help="Optional positional path to .eprj3/.epro2/.enet")
+    p_sim.add_argument("--path", default=None, help="Path to .eprj3 folder, .epro2 archive, or .enet netlist")
+    p_sim.add_argument("--mode", choices=["auto", "spice", "analytical"], default="auto", help="Simulation mode (default: auto)")
+    p_sim.add_argument("--focus-net", default=None, help="Optional net filter substring")
+    p_sim.add_argument("--out-dir", default=None, help="Optional output directory for .cir decks & JSON")
+    p_sim.add_argument("--html", default=None, help="Optional output path for zero-CDN SVG waveform HTML report")
+    p_sim.add_argument("--ngspice-bin", default=None, help="Optional explicit path to ngspice_con / ngspice binary")
+    p_sim.add_argument("--max-blocks", type=int, default=8, help="Max auto-discovered subcircuits to analyze (default: 8)")
+    p_sim.add_argument("--doctor", action="store_true", help="Check ngspice availability and exit without running simulation")
+    p_sim.add_argument("--json", action="store_true")
 
     p_rm = sub.add_parser("roadmap", help="Print progress-first 3-way entry map, canonical 6-phase path, rule mode, compact JSON contracts & module map")
     p_rm.add_argument("--path", "--project", dest="project_path", default=None, help="Optional existing .eprj3/.epro2 path to assess progress first and skip completed stages")
@@ -1180,6 +1252,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         for w in (tp_res.get("provenance") or {}).get("warnings") or []:
             print(w, file=sys.stderr)
+        if args.with_plugins or args.without_plugins:
+            wp = [s.strip() for s in str(args.with_plugins).split(",") if s.strip()] if args.with_plugins else None
+            wop = [s.strip() for s in str(args.without_plugins).split(",") if s.strip()] if args.without_plugins else None
+            plg_pipe_res = get_plugin_registry(project_dir=proj_p).run_pipeline(
+                proj_p,
+                stage="signoff",
+                with_plugins=wp,
+                without_plugins=wop,
+            )
+            tp_res["plugins"] = plg_pipe_res
+            if int(tp_res.get("exit_code", 0)) == 0 and int(plg_pipe_res.get("exit_code", 0)) != 0:
+                tp_res["exit_code"] = int(plg_pipe_res["exit_code"])
         if args.compact:
             from .evidence import compact_report
             tp_res = compact_report(tp_res)
@@ -1482,6 +1566,134 @@ def main(argv: list[str] | None = None) -> int:
             if fc_res.get("html_report"):
                 print(f"\nHTML Report : {fc_res['html_report']}")
         return 0
+
+    if args.cmd == "plugin":
+        def _parse_kv(items: list[str] | None) -> dict[str, Any]:
+            parsed: dict[str, Any] = {}
+            for raw in items or []:
+                if "=" not in raw:
+                    parsed[raw.strip()] = True
+                    continue
+                k, v = raw.split("=", 1)
+                k = k.strip()
+                vs = v.strip()
+                low = vs.lower()
+                if low == "true":
+                    parsed[k] = True
+                elif low == "false":
+                    parsed[k] = False
+                else:
+                    try:
+                        parsed[k] = int(vs) if vs.isdigit() or (vs.startswith("-") and vs[1:].isdigit()) else float(vs)
+                    except ValueError:
+                        parsed[k] = vs
+            return parsed
+
+        def _csv(raw: str | None) -> list[str] | None:
+            if not raw:
+                return None
+            return [s.strip() for s in str(raw).split(",") if s.strip()]
+
+        act = args.plugin_action
+        if act == "list":
+            pdir = Path(args.project) if args.project else Path.cwd()
+            reg = get_plugin_registry(project_dir=pdir)
+            rows = reg.list_plugins(
+                project_dir=pdir,
+                with_plugins=_csv(args.with_plugins),
+                without_plugins=_csv(args.without_plugins),
+            )
+            print(json.dumps({"ok": True, "count": len(rows), "plugins": rows}, ensure_ascii=False, indent=2))
+            return 0
+        if act in {"enable", "disable"}:
+            pdir = Path(args.project) if args.project else Path.cwd()
+            reg = get_plugin_registry(project_dir=pdir)
+            try:
+                res_t = reg.set_enabled(args.name, act == "enable", project_dir=pdir, scope=args.scope)
+            except (KeyError, ValueError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 1
+            print(json.dumps(res_t, ensure_ascii=False, indent=2))
+            return 0
+        if act == "doctor":
+            pdir = Path(args.project) if args.project else Path.cwd()
+            reg = get_plugin_registry(project_dir=pdir)
+            doc_res = reg.doctor(project_dir=pdir)
+            print(json.dumps(doc_res, ensure_ascii=False, indent=2))
+            return 0
+        if act == "run":
+            ppath = Path(args.project_path)
+            reg = get_plugin_registry(project_dir=ppath)
+            r_obj = reg.run_plugin(
+                args.name,
+                ppath,
+                params=_parse_kv(args.param),
+                stage=args.stage,
+                out_dir=Path(args.out_dir) if args.out_dir else None,
+                force_enable=(not bool(args.no_force)),
+                project_dir=ppath,
+            )
+            print(json.dumps(r_obj.to_dict(), ensure_ascii=False, indent=2))
+            return int(r_obj.exit_code)
+        if act == "pipeline":
+            ppath = Path(args.project_path)
+            reg = get_plugin_registry(project_dir=ppath)
+            pipe_res = reg.run_pipeline(
+                ppath,
+                stage=args.stage,
+                with_plugins=_csv(args.with_plugins),
+                without_plugins=_csv(args.without_plugins),
+                params=_parse_kv(args.param),
+                out_dir=Path(args.out_dir) if args.out_dir else None,
+            )
+            print(json.dumps(pipe_res, ensure_ascii=False, indent=2))
+            return int(pipe_res["exit_code"])
+        if act == "scaffold":
+            reg = get_plugin_registry(project_dir=Path.cwd())
+            try:
+                sc_res = reg.scaffold_plugin(
+                    args.name,
+                    Path(args.target_dir),
+                    title=args.title,
+                    category=args.category,
+                    with_test=(not bool(args.no_test)),
+                )
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 1
+            print(json.dumps(sc_res, ensure_ascii=False, indent=2))
+            return 0
+
+    if args.cmd == "sim":
+        if args.doctor:
+            from .plugins.sim_suite import doctor_sim
+
+            ds = doctor_sim(ngspice_bin=args.ngspice_bin)
+            print(json.dumps(ds, ensure_ascii=False, indent=2))
+            return 0 if ds.get("available") else 2
+        eff_sim_path = args.path or args.input_path
+        if not eff_sim_path:
+            p_sim.error("sim requires <project_path> or --path <project_path> (or pass --doctor)")
+        sim_p = Path(eff_sim_path)
+        reg = get_plugin_registry(project_dir=sim_p)
+        sim_params: dict[str, Any] = {
+            "mode": args.mode,
+            "focus_net": args.focus_net,
+            "html_out": args.html,
+            "ngspice_bin": args.ngspice_bin,
+            "max_blocks": args.max_blocks,
+        }
+        sim_res = reg.run_plugin(
+            "sim",
+            sim_p,
+            params=sim_params,
+            stage="audit",
+            out_dir=Path(args.out_dir) if args.out_dir else None,
+            force_enable=True,
+            project_dir=sim_p,
+        )
+        print(json.dumps(sim_res.to_dict(), ensure_ascii=False, indent=2))
+        return int(sim_res.exit_code)
 
     if args.cmd == "roadmap":
         rm_res = build_agent_roadmap(
