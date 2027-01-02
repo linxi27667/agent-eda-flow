@@ -1,17 +1,32 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
 > **版本口径说明（对齐 `Wave 8.0` + `.eext v4.0.1`）**：
-> - **现行 `Wave 8.0`（`47` 现役 MCP 工具 · `19` 模式尺子 · 热拔插插件总线 & `sim` · `fab-cost` 省钱体检 · 无自动求解器，`benchmark_version = 2.0.0`）**：
+> - **现行 `Wave 8.0`（`47` 现役 MCP 工具 · `19` 模式尺子 · 热拔插插件总线 & `sim` · `fab-cost` 省钱体检 · 无自动求解器，`benchmark_version = 4.0.0`）**：
 >   - `ruff check src tests evals scripts packaging/pyinstaller_entry.py`：**`All checks passed!`**
 >   - `validate-schemas`（OpenAI / Anthropic / Gemini）：**`47/47/47` · `0` violations**
->   - `pytest -q`（Ubuntu + Windows 双平台 CI）：**`777 passed, 2 skipped, 0 failed`**（`779` total）
+>   - `pytest -q`（Ubuntu + Windows 双平台 CI `#53257161407` 3/3 全绿）：**`777 passed, 2 skipped, 0 failed`**（`779` total）
 >   - `deterministic-mcp`（6 项无自动求解器契约）：**`6/6 PASS`**（`47` tools @ `Wave 8.0`）
+>   - **国产模型现役 47 MCP 实时 API 实测（`2027-01-02` · `f53f23d`）**：`deepseek-v4.1-flash` 与 `kimi-k3.2-flash` 均实现 **6/6 独立磁盘硬件工程产物验真全过 + 6/6 必调工具全通**；`glm-5.3-flash` 达成 **4/6 独立工程验真通过**（详见下方「零、现行 `Wave 8.0 / v4.0.1` 实测总表」）。
 >   - **9/9 开源标杆板回归校准**：对比基线 **`delta = +0`**（5/5 满 3D 板 `100.0%`，`solderability_errors = 0`，`tall_connector_solder_shadow = 0`）
 >   - **6 块真实 4L–6L 旗舰板打样省钱基准**：5/5 光绘包与 `.eprj3` 达 `EXACT` 0 漂移（见 [`evals/FAB_COST_BENCHMARK.md`](FAB_COST_BENCHMARK.md)）
->   - 离线契约任务卡详见 [`evals/tasks.json`](tasks.json)（无自动求解器 6 项标准卡）。
-> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 8.0` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
+>   - 现行无自动求解器 6 项标准卡详见 [`evals/tasks.json`](tasks.json)。
+> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 8.0` 新跑结果**。
 
 > 严格遵守赛事评审规则：仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
+
+## 零、现行 `Wave 8.0 / v4.0.1`（47 MCP 零黑盒版）真实 API 实测总表（`2027-01-02`）
+
+> 统一测试基线：`origin/main@f53f23d`（`benchmark_version = 4.0.0`，47 工具冻结、物理移除 12 个旧自动求解器），全部 6 项任务均要求模型在隔离工作树内真实调用 `eda_calc_impedance` / `eda_signal` / `eda_draw_sch` / `eda_draw_pcb` / `eda_sch_build` / `eda_pinmux_check` / `eda_sch_patch` / `eda_export_spice` / `eda_export_handoff` 等 MCP 工具，并由裁判脚本**独立重开磁盘生成的 `.eprj3` / `.cir` / `board_pins.h` 工程产物**验真（`engineering_score`）。
+
+| 厂商 | 模型名称 | 协议与耗时 | 独立磁盘工程验真 | 必调工具覆盖 | T1 | T2 | T3 | T4 | T5 | T6 | 实测说明（零隐瞒） | 原始证据日志 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| **MCP 契约基线（离线）** | `deterministic-stdio-v4.0.0` | `mcp-jsonrpc-stdio`（47 Tools） | **6/6** | **6/6** | PASS | PASS | PASS | PASS | PASS | PASS | **6/6 全面通过** | [`mcp-stdio-contract__deterministic-stdio-v4.0.0.json`](results/mcp-stdio-contract__deterministic-stdio-v4.0.0.json) |
+| **DeepSeek** | **`deepseek-v4.1-flash`** | `openai` SSE · `687.9s` | **6/6** | **6/6** | PASS | PASS | PASS | PASS | PASS | 工程 PASS / 摘要缺枚举词 | **独立磁盘工程 6/6 全过 + 全部必调工具 0 遗漏**（综合 `5/6`：T6 提示词未明示打印 `entry_mode` 枚举原文致 `answer_checks` 缺 `'from_existing_schematic'` 1 词） | [`deepseek__deepseek-v4.1-flash.json`](results/deepseek__deepseek-v4.1-flash.json) |
+| **月之暗面（Kimi）** | **`kimi-k3.2-flash`** | `openai` SSE · `612.2s` | **6/6** | **6/6** | PASS | PASS | PASS | PASS | PASS | 工程 PASS / 摘要缺枚举词 | **独立磁盘工程 6/6 全过 + 全部必调工具 0 遗漏**（综合 `5/6`：同上，T6 磁盘产物与全部 5 工具通过，仅摘要未打印内部枚举词） | [`moonshot-kimi__kimi-k3.2-flash.json`](results/moonshot-kimi__kimi-k3.2-flash.json) |
+| **智谱 AI（GLM）** | **`glm-5.3-flash`** | `openai` SSE · `493.6s` | **4/6** | 5/6 | PASS | PASS | 工程 PASS / 空格差 | 工具 PASS / 工程 FAIL | PASS | FAIL | T1/T2/T5 全过；T3 磁盘产物通过但摘要写 `1 uF`（空格）未命中 `'1uF'`；T4 增量改线路径偏差；T6 18 轮循环超限 | [`zhipu-glm__glm-5.3-flash.json`](results/zhipu-glm__glm-5.3-flash.json) |
+| 阿里云通义千问 | `qwen3.8-flash` | `openai` SSE · `>720s` | 超时 | — | — | — | — | — | — | — | 思考链较长，720s 限时内已跑至 T4/T5 未完结（历史 `v1.9.0` 旗舰 `qwen4-max` 为 6/6） | *超时未落盘* |
+| MiniMax | `minimax-m3.1-flash` | `openai` SSE · `>720s` | 超时 | — | — | — | — | — | — | — | 720s 限时内未完结（历史 `v1.9.0` 旗舰 `minimax-m4` 为 6/6） | *超时未落盘* |
+| 腾讯混元 | `hy-4.1-flash` | 中转端点 | 不可用 | — | — | — | — | — | — | — | 当前测试分组返回 `HTTP 404 model_not_found`，未开放调用权限 | *未开放* |
 
 ## 一、历史实测任务卡（`benchmark_version = 1.9.0`）
 

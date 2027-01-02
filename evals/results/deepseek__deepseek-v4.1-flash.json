@@ -1,0 +1,284 @@
+{
+  "vendor": "DeepSeek",
+  "model": "deepseek-v4.1-flash",
+  "protocol": "openai",
+  "repo_version": "4.0.0",
+  "git_commit": "f53f23d",
+  "benchmark_version": "4.0.0",
+  "timestamp_utc": "2027-01-02T06:15:34+00:00",
+  "duration_s": 687.88,
+  "run_command": "uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-v4.1-flash --protocol openai --base-url https://api.hualong-ai.com/v1 --api-key-env HUALONG_API_KEY --save",
+  "tool_score": 5,
+  "engineering_score": 6,
+  "passed": false,
+  "tasks": [
+    {
+      "task_id": "T1_stackup_and_agent_draw",
+      "title": "叠层阻抗反演与 555 呼吸灯板信号追查及显式落笔验真",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "971eee43a59a122db8e4b5a015518c3a0cfb3e5019e0c07035dfd62f552efdf1"
+        },
+        "checks": [
+          {
+            "rule_id": "T1",
+            "verdict": "PASS",
+            "reason": "agent-authored copy preserves endpoints=True",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T1"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_calc_impedance",
+        "eda_signal",
+        "eda_get_roadmap",
+        "eda_plan_init",
+        "eda_workflow_check",
+        "eda_plan_init",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_plan_init",
+        "eda_signal"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "## 三件事完成情况（数字全部来自工具真实返回）\n\n### 1）嘉立创 JLC04161H-7628 四层板 CPWG 50Ω 线宽\n\n`eda_calc_impedance(mode=\"cpwg\", stackup_code=\"JLC04161H-7628\", target_ohm=50, gap_mil=12)` 返回：\n\n| 项 | 值 |\n|---|---|\n| 叠层 | JLC04161H-7628（**4 层**） |\n| 介质厚度 / Er | 8.28 mil / 4.4 |\n| 模式 / 目标 | cpwg / 50 Ω |\n| **求解线宽** | **13.26 mil = 0.337 mm** |\n| 共面间距 | 12 mil（给定） |\n| 反算阻抗 | 50.0 Ω（secondary_metric 2.75） |\n\n> 注意前提：这是 **4 层** 7628 叠层的解。而本次板子是 **2 层**（`copper_layers: [1,2]`，1=Top Layer，2=Bottom Layer，master score tier = 2L），所以 13.26 mil 只作为该叠层的电气参考值，并非本 2 层板的实测线宽。\n\n### 2）`eda_signal` 从 `U1.3` 追查\n\n起始网名 = **`PWM_OUT`**（不是 GND/VB"
+    },
+    {
+      "task_id": "T2_faulty_vs_fixed_emc_audit",
+      "title": "四层 MCU 板埋坑故障诊断与修复版复验",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "faulty": "f5c35119b701bf7a09bb4d8009e7bd5f34de8ef8d1e73f16869cbb63c0bf86b1",
+          "fixed": "c861e94cb040882d1ef24f1d7dbe66830f7c701bb0a3711a1387af80be96fcbf"
+        },
+        "checks": [
+          {
+            "rule_id": "T2",
+            "verdict": "PASS",
+            "reason": "faulty and repaired reviews",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T2"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_review_snapshot",
+        "eda_review_snapshot"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "已对两块板完成 `eda_review_snapshot` 一次性取证（Spec + Netlist + Physics + BOM + PCB 10 闸 + 四阶 Sign-Off），以下结论 100% 取自工具返回。\n\n## 一、总闸门对比\n\n| 检查项 | faulty_board | fixed_board |\n|---|---|---|\n| netlist | PASS | PASS |\n| physics | **FAIL** | PASS |\n| pcb | **FAIL** | PASS |\n| fourth_order_signoff | **FAIL** | **FAIL** |\n| eprj3 | **FAIL** | PASS |\n| 总 verdict | FAIL (exit 1) | **FAIL (exit 1)** |\n| eligible_for_release | false | **false** |\n\n## 二、faulty_board 核心隐患\n\n**1. ADC 分压超压（physics 唯一硬错）**\n- `MCU_ADC0`：R1(10kΩ) / R2(10kΩ) 从 `VDD24V`(24.0V) 分压 → **输出 12.00 V**，远超 3.3V MCU ADC 上限，status = `error`；R1 上功耗 14.4"
+    },
+    {
+      "task_id": "T3_spice_diff_and_handoff",
+      "title": "工业 IO 模块局部 SPICE 仿真、PR 改版 Diff 与 C11 固件交接",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "handoff": "bb30c96ecbd358175e55cdabc626ac406a5e9043a5befa5e04176b315cfd05f9"
+        },
+        "checks": [
+          {
+            "rule_id": "T3",
+            "verdict": "PASS",
+            "reason": "deck, revision delta and handoff files",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T3"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_export_spice",
+        "eda_diff_revisions",
+        "eda_export_handoff",
+        "eda_signal"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "三项任务全部完成，以下为 MCP 工具真实返回汇总（无任何推算/编造数字）。\n\n## 1）`MCU_ADC0` 局部 SPICE 网表（rev_a）\n- 工具：`eda_export_spice`，`focus_net=MCU_ADC0`、`stim_net=VDD24V`、`hops=4`\n- 结果：`generation=PASS`（deck 生成通过），`execution=UNMEASURED`、`performance=UNMEASURED`（未请求仿真运行），`eligible_for_release=false`\n- 网表文件：`out/eval_t3_spice/rev_a_mcu_adc0.cir`（deck sha 已记录）\n- 提取元件 **3** 个（脚号/节点均来自真实拓扑）：\n\n| 位号 | 器件 | 值 | 节点1 → 节点2 |\n|---|---|---|---|\n| R1 | R | 100kΩ | VDD24V → MCU_ADC0 |\n| R2 | R | 10kΩ | MCU_ADC0 → GND(0) |\n| C1 | C | 100nF | MCU_ADC0 → GND(0) |\n\n- 激励：`VSTIM VDD24V 0 DC 24 AC 1.0`（`rails_synthesized.VDD24V = 24.0 V`）\n- 未建模器件"
+    },
+    {
+      "task_id": "T4_agent_sch_build_pinmux_self_heal",
+      "title": "Agent 查真实引脚、构建 STM32H750 原理图并增量 ECO 自愈 PinMux 错误",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "764ba26774177b01b2d8d13c0c397143f77f03c8548892add12f75dda6c1c09f"
+        },
+        "checks": [
+          {
+            "rule_id": "T4",
+            "verdict": "PASS",
+            "reason": "final PinMux and U1.71",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T4"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_detect_env",
+        "eda_lcsc_pins",
+        "eda_lcsc_pins",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_lcsc_pins",
+        "eda_lcsc_pins",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_pinmux_check",
+        "eda_sch_patch",
+        "eda_pinmux_check",
+        "eda_signal"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "闭环完成。以下是 **100% 来自 MCP 工具真实返回** 的汇报。\n\n## 1) `eda_lcsc_pins C404010` 权威引脚事实\n\n| 项 | 值（工具返回） |\n|---|---|\n| MPN / LCSC | `STM32H750`（订货型号 STM32H750VBT6）/ `C404010` |\n| **物理引脚总数** | **100**（`pin_count: 100`, `pinCount: 100`） |\n| 封装 | `LQFP-100_L14.0-W14.0-P0.50-LS16.0-BL` |\n| **PA11 → 物理脚** | **70** |\n| **PA12 → 物理脚** | **71** |\n| 误接目标 PC15-OSC32_OUT → 物理脚 | 9 |\n| 数据来源 | `verified_sys_lib_snapshot`, deviceUuid `245fd491c0ed4ba48262c4da7dd784fc` |\n\n同时查得 `C165948`（TYPE-C-31-M-12）为 **16 pin**：`A6=DP1`, `B6=DP2`, `A7=DN1`, `B7=DN2`, `A5=CC1`, `B5=CC2`, `A4B9/B4A9=VBUS`, `A1B12/B1A12=GND`, `1-4=EH`。\n\n##"
+    },
+    {
+      "task_id": "T5_clean_board_zero_false_positive",
+      "title": "完好四层 MCU 板 10 门禁 PCB 零误报反幻觉对照审计",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "c861e94cb040882d1ef24f1d7dbe66830f7c701bb0a3711a1387af80be96fcbf"
+        },
+        "checks": [
+          {
+            "rule_id": "T5",
+            "verdict": "PASS",
+            "reason": "PCB audit",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T5"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_pcb_audit"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "## `eda_pcb_audit` 结果核实（`examples/case2-4layer-mcu-emc-audit/fixed_board`）\n\n我直接调用了 `eda_pcb_audit`（同时用 `eda_get_roadmap` 先确认工程状态），以下是 **MCP 工具的原始真实返回**，未做任何推断或补充。\n\n### 1) 你问的两个核心指标\n\n| 指标 | 工具真实返回 |\n|---|---|\n| `passed` | **`true`** |\n| `error_count`（汇总层） | **`0`** |\n| `warning_count`（汇总层） | `8` |\n| `total_issues` | `0` |\n| `pcb_title` | `PCB1` |\n| 板尺寸 | 2200 × 1400 mil（55.88 × 35.56 mm） |\n| 板层 | `copper_layers: [1, 2, 15, 16]` → 4 层 |\n| 元件 / 网络 / 走线 / 过孔 / 铺铜 | 13 / 8 / 151 / 12 / 2 |\n| 未布线网络 `unrouted_nets` | `0` |\n\n✅ **结论：10 项门禁聚合判定为 `passed = true`，汇总 `error_count = 0`** —— 与你预期一致，没有虚构的错误。\n"
+    },
+    {
+      "task_id": "T6_agent_authored_sch_and_pcb_closure",
+      "title": "进度分流 + 显式原理图构建 + 显式 PCB 落笔与工作流验收闭环",
+      "passed": false,
+      "tool_passed": false,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "ccb4de1ad36b1885348d608c88e1a83b42839dc9476837ff69743b30195896c9"
+        },
+        "checks": [
+          {
+            "rule_id": "T6",
+            "verdict": "PASS",
+            "reason": "disk signoff=FAIL",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T6"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_plan_init",
+        "eda_draw_sch",
+        "eda_plan_init",
+        "eda_draw_sch",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_draw_pcb",
+        "eda_workflow_check",
+        "eda_pcb_audit"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [
+        "from_existing_schematic"
+      ],
+      "final_answer_excerpt": "三段闭环全部执行完毕，以下是**100% 来自工具真实返回**的结果。\n\n## 第 1 段 · `case1-555-typec-breath-led/board_eprj3` 进度与结构勘察\n\n**`eda_get_roadmap`**（诊断，非批准）\n- 工作流 `agent_authored`，规则源 `knowledge_base_plus_project_rules`，版本 4.0.0\n- **`forbid_easyeda_native_autoplace: true` / `forbid_easyeda_native_autoroute: true`** —— 原生自动布局/布线物理移除，本次全程仅用 `eda_draw_sch` / `eda_draw_pcb` 显式落笔\n- 6 阶段路径：P0 规则与查脚 → P1 先画原理图 → P2 规则布局 → P3 规则布线 → P4 丝印 → P5 终调铺铜签核\n\n**`eda_plan_init`**（结构）\n| 项 | 真实值 |\n|---|---|\n| 叠层 | `JLC04161H-7628`（4 层） |\n| 板尺寸 | 1600 × 1000 mil |\n| 器件 | 10 总 / 10 已放置 / 0 板外 |\n| 主控 | U1 |\n| 宏区 | 仅 1 个 `AUX_PERIPHERAL`（含 C1 C"
+    }
+  ]
+}

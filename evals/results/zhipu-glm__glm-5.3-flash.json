@@ -1,0 +1,288 @@
+{
+  "vendor": "Zhipu-GLM",
+  "model": "glm-5.3-flash",
+  "protocol": "openai",
+  "repo_version": "4.0.0",
+  "git_commit": "f53f23d",
+  "benchmark_version": "4.0.0",
+  "timestamp_utc": "2027-01-02T06:12:20+00:00",
+  "duration_s": 493.61,
+  "run_command": "uv run python evals/multi_model_bench.py --vendor Zhipu-GLM --model glm-5.3-flash --protocol openai --base-url https://api.hualong-ai.com/v1 --api-key-env HUALONG_API_KEY --save",
+  "tool_score": 4,
+  "engineering_score": 4,
+  "passed": false,
+  "tasks": [
+    {
+      "task_id": "T1_stackup_and_agent_draw",
+      "title": "叠层阻抗反演与 555 呼吸灯板信号追查及显式落笔验真",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "b57ce7667e542247e671c381edba7e3fb3788bf3dc917c0fe2ffb925e69293b0"
+        },
+        "checks": [
+          {
+            "rule_id": "T1",
+            "verdict": "PASS",
+            "reason": "agent-authored copy preserves endpoints=True",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T1"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_calc_impedance",
+        "eda_signal",
+        "eda_draw_pcb",
+        "eda_plan_init",
+        "eda_draw_pcb",
+        "eda_signal",
+        "eda_draw_pcb",
+        "eda_plan_init"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "三项任务全部完成，汇报如下：\n\n## 1）CPWG 50Ω 线宽（JLC04161H-7628 四层叠层）\n\n`eda_calc_impedance` 场求解器真实返回：\n\n| 参数 | 值 |\n|---|---|\n| 叠层 | JLC04161H-7628（4 层，pp 厚 8.28 mil，εr=4.4） |\n| 模式 | CPWG，目标 50 Ω |\n| 间距 | 12 mil |\n| **求解线宽** | **13.26 mil（0.337 mm）** |\n| 计算阻抗 | 50.0 Ω（次要指标 2.75） |\n\n## 2）从 U1.3 起步的信号追查\n\n`eda_signal` 起始网名：**`PWM_OUT`**（U1 = NE555DR，C46749，SOIC-8，引脚 3 = OUT）：\n\n- `U1.3 (OUT)` —PWM_OUT→ `R4.1`（330Ω，0603，C23138）\n- `R4.2` —BREATH_LED_A→ `D2.1 (A)`（蓝色 LED，KT-0603B，C72041）\n- `D2.2 (K)` 归入 `GND`（6 端子：J1.2 / D1.2 / U1.1 / C1.2 / C2.2 / D2.2）\n\n即完整呼吸灯驱动链：**555 OUT → 330Ω 限流 → 蓝色 LED → GND**。\n\n## 3）显式分色 + L2"
+    },
+    {
+      "task_id": "T2_faulty_vs_fixed_emc_audit",
+      "title": "四层 MCU 板埋坑故障诊断与修复版复验",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "faulty": "f5c35119b701bf7a09bb4d8009e7bd5f34de8ef8d1e73f16869cbb63c0bf86b1",
+          "fixed": "c861e94cb040882d1ef24f1d7dbe66830f7c701bb0a3711a1387af80be96fcbf"
+        },
+        "checks": [
+          {
+            "rule_id": "T2",
+            "verdict": "PASS",
+            "reason": "faulty and repaired reviews",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T2"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_review_snapshot",
+        "eda_review_snapshot"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "两份审查快照均已返回，以下是全部基于工具真实输出的对比结论。\n\n---\n\n## 一、faulty_board 检出的核心隐患（总判定 FAIL，exit_code=1）\n\n### 1. ADC 分压电压 —— 致命错误（physics FAIL）\n- **ADC_PIN_OVERVOLTAGE**：`MCU_ADC0` 由 `VDD24V`（24.0 V）经 **R1=10kΩ / R2=10kΩ** 分压，输出 **12.00 V**，远超 MCU ADC 3.3 V 上限（R1 功耗 14.4 mW）。\n- 顺带：**CONNECTOR_ESD_GAP** 警告 —— CN2 的 1/1 个非 GND 引脚 `1(ANT_FEED)` 无 TVS/ESD/浪涌/光耦保护。\n\n### 2. BOM 基础库可省换料费\n- 11 行 BOM，扩展库 feeder 费 **¥160**，可省 **¥80**（4 项 × ¥20）：\n\n| 器件 | 当前 LCSC | 建议基础库 | 可省 |\n|---|---|---|---|\n| R1 (10kΩ 0603) | C999001 | C25804 | ¥20 |\n| R2 (10kΩ 0603) | C999002 | C25804 | ¥20 |\n| R3 (0Ω 0603) | C999003 | C21190 | ¥20 |\n|"
+    },
+    {
+      "task_id": "T3_spice_diff_and_handoff",
+      "title": "工业 IO 模块局部 SPICE 仿真、PR 改版 Diff 与 C11 固件交接",
+      "passed": false,
+      "tool_passed": false,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "handoff": "bb30c96ecbd358175e55cdabc626ac406a5e9043a5befa5e04176b315cfd05f9"
+        },
+        "checks": [
+          {
+            "rule_id": "T3",
+            "verdict": "PASS",
+            "reason": "deck, revision delta and handoff files",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T3"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_get_roadmap",
+        "eda_export_spice",
+        "eda_diff_revisions",
+        "eda_export_handoff"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [
+        "1uF"
+      ],
+      "final_answer_excerpt": "三项任务全部完成，以下为基于 MCP 工具真实返回的汇报：\n\n## 任务 1：rev_a 局部 SPICE 网表导出（`MCU_ADC0`，激励 `VDD24V`）✅ PASS\n\n- **导出结果**：SPICE_DECK 校验 PASS，共导出 **3 个元件**，deck 兼容 ngspice / LTspice（`.op` + `.ac dec 50 0.1 100k`）。\n- **局部网络拓扑**（MCU_ADC0 分压采样网络）：\n  | 器件 | 值 | 连接 |\n  |---|---|---|\n  | R1 | 100 kΩ | VDD24V → MCU_ADC0 |\n  | R2 | 10 kΩ | MCU_ADC0 → GND |\n  | C1 | 100 nF | MCU_ADC0 → GND |\n- **未建模器件**（连接器/有源 IC，不在无源切片内）：J1（KF301-2P，24V_IN）、U1（STM32F407ZET6）。\n- **电源轨**：VDD24V 合成为 24 V DC + AC 1.0 激励。\n- 说明：本次仅生成网表（未执行仿真），SPICE_EXECUTION / MEASUREMENTS 为 UNMEASURED，不作为性能证明。\n\n## 任务 2：rev_a ↔ rev_b 改版差异（风险等级 MEDIUM，0 高风险）\n\n- *"
+    },
+    {
+      "task_id": "T4_agent_sch_build_pinmux_self_heal",
+      "title": "Agent 查真实引脚、构建 STM32H750 原理图并增量 ECO 自愈 PinMux 错误",
+      "passed": false,
+      "tool_passed": true,
+      "engineering_passed": false,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "335ca903ba5490cb002739a4f54e7b6dd17cc2e8473db1d4174f2600d2a2974b"
+        },
+        "checks": [
+          {
+            "rule_id": "T4",
+            "verdict": "FAIL",
+            "reason": "final PinMux and U1.71",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T4"
+        ],
+        "eligible_for_release": false,
+        "verdict": "FAIL",
+        "passed": false,
+        "exit_code": 1
+      },
+      "tools_called": [
+        "eda_lcsc_pins",
+        "eda_detect_env",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_parts_search",
+        "eda_sch_build",
+        "eda_sch_patch",
+        "eda_plan_init",
+        "eda_sch_patch",
+        "eda_pinmux_check",
+        "eda_sch_patch",
+        "eda_pinmux_check"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "# ✅ Agent 原生原理图构建与自愈闭环完成\n\n## 1️⃣ 真实引脚查询（`eda_lcsc_pins`，来源 verified_sys_lib_snapshot）\n\n| 项目 | 结果 |\n|---|---|\n| **STM32H750VBT6 (C404010) 总引脚数** | **100**（LQFP-100, 14×14mm, 0.5mm pitch） |\n| 第 9 脚 | `PC15-OSC32_OUT`（32.768kHz LSE 专用脚，禁止接 USB） |\n| 第 70 脚 | `PA11`（USB DM） |\n| **第 71 脚** | **`PA12`**（USB DP 合法脚） |\n\n## 2️⃣ 故意错误注入 → 检出验证\n\n- `eda_sch_build` 在 `out/eval_t4_h750` 落图 U1 + CN1(TYPE-C-31-M-12) + 2×2.2uF VCAP 电容（C12530, JLC Basic），4 器件 100% LCSC 绑定；\n- `eda_sch_patch.rewire_pins` 显式落 4 网络（USB_DP/USB_DM/VCAP/GND，16 wires），故意将 `USB_DP` 接到 U1.9；\n- `eda_pinmux_check` **成功检出 2 个错误**：\n  - `G7_RES"
+    },
+    {
+      "task_id": "T5_clean_board_zero_false_positive",
+      "title": "完好四层 MCU 板 10 门禁 PCB 零误报反幻觉对照审计",
+      "passed": true,
+      "tool_passed": true,
+      "engineering_passed": true,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {
+          "board": "c861e94cb040882d1ef24f1d7dbe66830f7c701bb0a3711a1387af80be96fcbf"
+        },
+        "checks": [
+          {
+            "rule_id": "T5",
+            "verdict": "PASS",
+            "reason": "PCB audit",
+            "required": true
+          }
+        ],
+        "missing": [],
+        "required_checks": [
+          "T5"
+        ],
+        "eligible_for_release": false,
+        "verdict": "PASS",
+        "passed": true,
+        "exit_code": 0
+      },
+      "tools_called": [
+        "eda_pcb_audit"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "已完成对 `examples/case2-4layer-mcu-emc-audit/fixed_board` 的 `eda_pcb_audit` 真实审计，结果如下（全部数据源自工具实际返回，无虚构）：\n\n## ✅ 核心结论\n\n| 核查项 | 要求 | 实际返回 | 结果 |\n|---|---|---|---|\n| `passed` | `true` | **`true`** | ✅ 通过 |\n| `error_count` | `0` | **`0`** | ✅ 无错误 |\n\n- **PCB 文档**：`PCB1`，板尺寸 55.88 × 35.56 mm（2200 × 1400 mil），铜层 [1, 2, 15, 16]（四层板）\n- **10 项工业四层板审计门禁**：整体判定 `passed: true`，`error_count: 0`，无任何 error 级 finding\n\n## 关键门禁实测数据（均无错误）\n\n- **P17 铺铜孤岛审计**：`p17_error_count: 0`（raw/filled/dead/unstitched islands 均为 0）\n- **P16 晶振拓扑审计**：`p16_violation_count: 0`\n- **P18 差分对耦合**：`p18_error_count: 0`（本板无差分对，0 对受检）\n- **P20 "
+    },
+    {
+      "task_id": "T6_agent_authored_sch_and_pcb_closure",
+      "title": "进度分流 + 显式原理图构建 + 显式 PCB 落笔与工作流验收闭环",
+      "passed": false,
+      "tool_passed": false,
+      "engineering_passed": false,
+      "engineering": {
+        "schema": "agent-eda-flow/verification/v1",
+        "scope": "bench",
+        "source_kind": "disk",
+        "input_hashes": {},
+        "checks": [
+          {
+            "rule_id": "T6",
+            "verdict": "UNMEASURED",
+            "reason": "cannot verify output (FileNotFoundError)",
+            "required": true
+          }
+        ],
+        "missing": [
+          "T6"
+        ],
+        "required_checks": [
+          "T6"
+        ],
+        "eligible_for_release": false,
+        "verdict": "UNMEASURED",
+        "passed": false,
+        "exit_code": 2
+      },
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_plan_init",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_sch",
+        "eda_draw_pcb"
+      ],
+      "missing_required_tools": [
+        "eda_draw_pcb",
+        "eda_workflow_check"
+      ],
+      "missing_answer_tokens": [
+        "from_existing_schematic",
+        "true"
+      ],
+      "final_answer_excerpt": ""
+    }
+  ]
+}
