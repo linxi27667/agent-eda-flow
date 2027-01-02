@@ -4,15 +4,16 @@
 
 **Deleted 70,820 lines of black-box autorouters — let AI draft 6-layer, 254-part, 0-DRC boards in EasyEDA Pro using 19 deterministic CAD rulers.**
 
-[![Release v4.0.0](https://img.shields.io/badge/Release-v4.0.0_(Wave_7.8)-0E6B47.svg)](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.0)
-[![Companion .eext](https://img.shields.io/badge/EasyEDA_Pro-.eext_v4.0.0-0066FF.svg)](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext)
+[![Release v4.0.1](https://img.shields.io/badge/Release-v4.0.1_(Wave_8.0)-0E6B47.svg)](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.1)
+[![Companion .eext](https://img.shields.io/badge/EasyEDA_Pro-.eext_v4.0.1-0066FF.svg)](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext)
+[![Demo Video](https://img.shields.io/badge/4K60_Demo_Video-Bilibili-FB7299.svg)](https://www.bilibili.com/video/BV1YB2YzEEdY/)
 [![Live Showcase](https://img.shields.io/badge/Live_Showcase-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-776_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-777_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[**Judges 3-Min Guide (CN)**](docs/JUDGES_GUIDE.md) · [**Live Interactive Showcase**](https://linxi27667.github.io/agent-eda-flow/) · [**Download `.eext v4.0.0`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**Acceptance Table**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**中文文档**](README.md)
+[**4K60 Demo Video (Bilibili)**](https://www.bilibili.com/video/BV1YB2YzEEdY/) · [**Judges 3-Min Guide (CN)**](docs/JUDGES_GUIDE.md) · [**Live Interactive Showcase**](https://linxi27667.github.io/agent-eda-flow/) · [**Download `.eext v4.0.1`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext) · [**Acceptance Table**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**中文文档**](README.md)
 
 <br>
 
@@ -20,17 +21,17 @@
   <img src="https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/hero_demo.webp" width="900" alt="AgentEDA-Flow v4.0.0 15s Highlight Demo: 4 Boards 2,064 Parts -> AI Schematic & 6L PCB Routing -> 0 Unrouted / 126-Rule Native 0-DRC -> Companion Plugin 94 A -> WebGPU 3D">
 </a>
 
-<sub>15s live demo loop: 4 boards / 2,064 parts → dual-screen AI schematic & 6L PCB routing → TitanEdge-S31 V1 <b>0 unrouted / 126-rule native 0-DRC</b> → Companion Plugin <b>94 A</b> → WebGPU 3D <b>243/243 100% solids</b> (<a href="https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/cover_hero.jpg">4:3 Hero Cover</a> · <a href="https://linxi27667.github.io/agent-eda-flow/">Interactive Showcase</a>)</sub>
+<sub>15s live demo loop: 4 boards / 2,064 parts → dual-screen AI schematic & 6L PCB routing → TitanEdge-S31 V1 <b>0 unrouted / 126-rule native 0-DRC</b> → Companion Plugin <b>94 A</b> → WebGPU 3D <b>243/243 100% solids</b> (<a href="https://www.bilibili.com/video/BV1YB2YzEEdY/">Full 4K60 Demo Video</a> · <a href="https://linxi27667.github.io/agent-eda-flow/">Interactive Showcase</a>)</sub>
 
 </div>
 
 ---
 
-### Real Eye · Real Ruler · Iron Gate — Zero-Black-Box EDA (`v4.0.0` · Wave 7.8)
+### Real Eye · Real Ruler · Iron Gate — Zero-Black-Box EDA (`v4.0.1` · Wave 8.0)
 
 All **12 legacy black-box auto-placers/auto-routers were physically removed in `v7.0` (`-70,820` lines)** — `pcb-place`, `pcb-route`, and `auto-layout` exit `2` by design. Pure Python 3.11+ reads and writes V4 EasyEDA Pro `.eprj3` / `.epro2` files in `<0.5s` with **zero runtime dependencies** (`dependencies = []`), while every placement, fanout, corner, via, and copper pour decision stays 100% transparent under the engineer & AI Agent (see [Agent-Authored Drawing](docs/AGENT_DRAWING.md) · [`DESIGN.md`](DESIGN.md)):
 
-- **Real Eye**: `47` atomic stdio MCP tools (`47/47/47` OpenAI / Anthropic / Gemini Schema zero violations) + **`.eext v4.0.0` EasyEDA Pro Companion Extension** ([`extension/`](extension/README.md)) + **Native WebGPU 4-angle 3D capture (`review_3d: VERIFIED`)**.
+- **Real Eye**: `47` atomic stdio MCP tools (`47/47/47` OpenAI / Anthropic / Gemini Schema zero violations) + **`.eext v4.0.1` EasyEDA Pro Companion Extension** ([`extension/`](extension/README.md)) + **Native WebGPU 4-angle 3D capture (`review_3d: VERIFIED`)**.
 - **Real Ruler**: `sch-compose` (0-token compact `carbon-a4` modules + Wave 7.8 declarative `links`) + **19-mode deterministic `pcb-ruler`** (`place_array`, `place_relative`, `via_pockets`, `qfn_escape`, `diff_pair`, `diff_bundle`, `bga_fanout`, `corridor`, `bus_river`, `power_fanout`, `via_fence`, `prune_redundant`, `gloss`, `bundle_inspect`, plus Wave 7.8 `rounded45_pair`, `round_tune`, `check_channels`, `near_fanout`, `return_stitch`).
 - **Iron Gate (Honest Tri-State `0 / 1 / 2`)**: Schematic `G_SCH1..19` → PCB `P1..P26` (`--strict-3d` 100% 3D models, standalone `STRING` `S4`, white-box anti-sticking, dual-side solderability/shadow, Wave 7.8 1:1 native clearance parity) → Shapely RS-274X real-copper LVS & return-corridor projection → EasyEDA Pro native DRC. Missing evidence or unavailable `geometry` exits `2` (`UNMEASURED`); offline `PASS` never authorizes manufacturing release. See [W0–W1](docs/W01_VERIFICATION.md) · [W2 LVS](docs/W02_ARTWORK_LVS.md) · [W3 Native](docs/W03_NATIVE_VERIFICATION.md) · [W4 SPICE](docs/W04_SPICE_VERIFICATION.md) · [W5 Optimizer](docs/W05_CANDIDATE_OPTIMIZER.md) · [W6 Contracts](docs/W06_MODULE_CONTRACTS.md).
 
@@ -42,7 +43,7 @@ All **12 legacy black-box auto-placers/auto-routers were physically removed in `
 
 ## 30-Second Onboarding (Pick Your Path)
 
-- **Path A — Zero-Python 10s Companion Extension**: Download [`agent-eda-flow-companion-4.0.0.eext`](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) (`275 KB`, zero external permissions) and import into EasyEDA Pro, or open [`extension/iframe/index.html`](extension/iframe/index.html) directly in any browser with its built-in demo board.
+- **Path A — Zero-Python 10s Companion Extension**: Download [`agent-eda-flow-companion-4.0.1.eext`](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext) (`288 KB`, zero external permissions, fixes Issue #1 DRC grouping & 132-part honest BOM snapshot) and import into EasyEDA Pro, or open [`extension/iframe/index.html`](extension/iframe/index.html) directly in any browser with its built-in demo board.
 - **Path B — One-Line Skill & 47-Tool MCP Install**:
   ```bash
   # Install Agent Skill + 16 hardware/EMC playbooks (Claude Code / Cursor / Codex / Antigravity)

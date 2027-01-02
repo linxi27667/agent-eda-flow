@@ -1,5 +1,5 @@
 /**
- * AgentEDA-Flow Offline Hardware Toolkit & Engine Bridge for EasyEDA Pro (v4.0.0)
+ * AgentEDA-Flow Offline Hardware Toolkit & Engine Bridge for EasyEDA Pro (v4.0.1)
  * Author: Jeason Liu · GitHub: @linxi27667 (https://github.com/linxi27667/agent-eda-flow)
  *
  * Defaults to zero-config, zero-network offline hardware tools (DRC/DFM audit, stackup impedance,
@@ -153,7 +153,7 @@ export async function openReportLocator(): Promise<void> {
 
 export async function about(): Promise<void> {
   const msg = [
-    "AgentEDA-Flow 硬件工具箱与引擎桥 v4.0.0 (MIT)",
+    "AgentEDA-Flow 硬件工具箱与引擎桥 v4.0.1 (MIT)",
     "Author: Jeason Liu · GitHub: @linxi27667",
     "GitHub: https://github.com/linxi27667/agent-eda-flow",
     "",
@@ -163,6 +163,6 @@ export async function about(): Promise<void> {
   if (typeof eda !== "undefined" && eda.sys_Dialog?.showInformationMessage) {
     eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 硬件工具箱与引擎桥");
   } else if (typeof eda !== "undefined" && eda.sys_ToastMessage?.showMessage) {
-    eda.sys_ToastMessage.showMessage("AgentEDA-Flow v4.0.0 (MIT) · @linxi27667");
+    eda.sys_ToastMessage.showMessage("AgentEDA-Flow v4.0.1 (MIT) · @linxi27667");
   }
 }

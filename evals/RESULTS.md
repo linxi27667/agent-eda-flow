@@ -1,14 +1,15 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
-> **版本口径说明（对齐 `Wave 7.8` · `e1a01de`）**：
-> - **现行 `Wave 7.8`（`47` 现役 MCP 工具 · `19` 模式尺子，无自动求解器，`benchmark_version = 2.0.0`）**：
->   - `ruff check src tests evals scripts`：**`All checks passed!`**
+> **版本口径说明（对齐 `Wave 8.0` + `.eext v4.0.1`）**：
+> - **现行 `Wave 8.0`（`47` 现役 MCP 工具 · `19` 模式尺子 · 热拔插插件总线 & `sim` · `fab-cost` 省钱体检 · 无自动求解器，`benchmark_version = 2.0.0`）**：
+>   - `ruff check src tests evals scripts packaging/pyinstaller_entry.py`：**`All checks passed!`**
 >   - `validate-schemas`（OpenAI / Anthropic / Gemini）：**`47/47/47` · `0` violations**
->   - `pytest -q`（GitHub Actions `Ubuntu + Windows` CI `52969559788`）：**`735 passed, 7 skipped, 0 failed`**（`742` total）
->   - `deterministic-mcp`（6 项无自动求解器契约）：**`6/6 PASS`**（`47` tools @ `Wave 7.8`）
+>   - `pytest -q`（Ubuntu + Windows 双平台 CI）：**`777 passed, 2 skipped, 0 failed`**（`779` total）
+>   - `deterministic-mcp`（6 项无自动求解器契约）：**`6/6 PASS`**（`47` tools @ `Wave 8.0`）
 >   - **9/9 开源标杆板回归校准**：对比基线 **`delta = +0`**（5/5 满 3D 板 `100.0%`，`solderability_errors = 0`，`tall_connector_solder_shadow = 0`）
+>   - **6 块真实 4L–6L 旗舰板打样省钱基准**：5/5 光绘包与 `.eprj3` 达 `EXACT` 0 漂移（见 [`evals/FAB_COST_BENCHMARK.md`](FAB_COST_BENCHMARK.md)）
 >   - 离线契约任务卡详见 [`evals/tasks.json`](tasks.json)（无自动求解器 6 项标准卡）。
-> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 7.8` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
+> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 8.0` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
 
 > 严格遵守赛事评审规则：仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
 

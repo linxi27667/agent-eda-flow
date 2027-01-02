@@ -4,17 +4,18 @@
 
 **删掉 70,820 行黑盒自动布线，让 AI 用 19 把 CAD 尺子在嘉立创 EDA 专业版自主画出 6 层 254 器件 0-DRC 复杂板。**
 
-[![Release v4.0.0](https://img.shields.io/badge/Release-v4.0.0_(Wave_7.8)-0E6B47.svg)](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.0)
-[![Companion .eext](https://img.shields.io/badge/EasyEDA_Pro-.eext_v4.0.0_下载-0066FF.svg)](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext)
+[![Release v4.0.1](https://img.shields.io/badge/Release-v4.0.1_(Wave_8.0)-0E6B47.svg)](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.1)
+[![Companion .eext](https://img.shields.io/badge/EasyEDA_Pro-.eext_v4.0.1_下载-0066FF.svg)](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext)
+[![Demo Video](https://img.shields.io/badge/B站_4K60_演示-BV1YB2YzEEdY-FB7299.svg)](https://www.bilibili.com/video/BV1YB2YzEEdY/)
 [![Live Showcase](https://img.shields.io/badge/在线交互展台-GitHub_Pages-2563EB.svg)](https://linxi27667.github.io/agent-eda-flow/)
 [![MCP Server](https://img.shields.io/badge/MCP-47_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-776_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-777_Passed-16A34A.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md) · [**在线交互展台（多层走线 + 3D 滑块）**](https://linxi27667.github.io/agent-eda-flow/) · [**下载 `.eext v4.0.0` 伴生扩展**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext) · [**立项目标验收表**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**English**](README_EN.md)
+[**B 站 4K60 完整演示视频**](https://www.bilibili.com/video/BV1YB2YzEEdY/) · [**评委 3 分钟一键验收指南**](docs/JUDGES_GUIDE.md) · [**在线交互展台（多层走线 + 3D 滑块）**](https://linxi27667.github.io/agent-eda-flow/) · [**下载 `.eext v4.0.1` 伴生扩展**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext) · [**立项目标验收表**](ACCEPTANCE.md) · [**Agent Skill**](SKILL.md) · [**English**](README_EN.md)
 
-参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（插件 / CLI / SDK / MCP）** ｜ 基线：**`v4.0.0` · `Wave 7.8`**
+参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（插件 / CLI / SDK / MCP）** ｜ 基线：**`v4.0.1` · `Wave 8.0`**
 
 <br>
 
@@ -22,7 +23,7 @@
   <img src="https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/hero_demo.webp" width="900" alt="AgentEDA-Flow v4.0.0 15秒实机高光演示：4块板2064器件 -> AI原理图与6层PCB布线 -> 0飞线/126项原生0-DRC -> 伴生插件94A -> WebGPU 3D实景">
 </a>
 
-<sub>15 秒真机精华：4 块实板 2,064 元件 → AI 双屏实机画原理图 & 6 层 PCB 布线 → TitanEdge-S31 V1 <b>0 条未布飞线 / 原生 DRC 126 项 0 违规</b> → 伴生插件 <b>94 A</b> → WebGPU 3D <b>243/243 100% 实模</b>（<a href="https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/cover_hero.jpg">查看 4:3 高清封面</a> · <a href="https://linxi27667.github.io/agent-eda-flow/">进入交互展台放大细节</a>）</sub>
+<sub>15 秒真机精华：4 块实板 2,064 元件 → AI 双屏实机画原理图 & 6 层 PCB 布线 → TitanEdge-S31 V1 <b>0 条未布飞线 / 原生 DRC 126 项 0 违规</b> → 伴生插件 <b>94 A</b> → WebGPU 3D <b>243/243 100% 实模</b>（<a href="https://www.bilibili.com/video/BV1YB2YzEEdY/">观看 4K60 完整演示视频 BV1YB2YzEEdY</a> · <a href="https://linxi27667.github.io/agent-eda-flow/">进入交互展台放大细节</a>）</sub>
 
 </div>
 
@@ -30,9 +31,9 @@
 
 ### 「真眼 · 真尺 · 铁闸」——为什么把 12 个自动求解器全删了？
 
-黑盒自动布局/布线改不动、讲不清、过不了高速和安规。`AgentEDA-Flow`（`v4.0.0` · `Wave 7.8`）于 `v7.0` 物理移除全部 **12 个旧自动求解器（净减 `70,820` 行代码）**，工程读写 **零第三方运行依赖**（`pyproject.toml` `dependencies = []`，纯 Python 3.11+ `<0.5s` 直写嘉立创 V4 `.eprj3` / `.epro2`），把每颗器件坐标、每条拐弯和每颗过孔的决策权 100% 交还给工程师与 AI Agent（详见 [Agent 自主绘改短指南](docs/AGENT_DRAWING.md) · [`AGENTS.md`](AGENTS.md) · [`DESIGN.md`](DESIGN.md)）：
+黑盒自动布局/布线改不动、讲不清、过不了高速和安规。`AgentEDA-Flow`（`v4.0.1` · `Wave 8.0`）于 `v7.0` 物理移除全部 **12 个旧自动求解器（净减 `70,820` 行代码）**，工程读写 **零第三方运行依赖**（`pyproject.toml` `dependencies = []`，纯 Python 3.11+ `<0.5s` 直写嘉立创 V4 `.eprj3` / `.epro2`），把每颗器件坐标、每条拐弯和每颗过孔的决策权 100% 交还给工程师与 AI Agent（详见 [Agent 自主绘改短指南](docs/AGENT_DRAWING.md) · [`AGENTS.md`](AGENTS.md) · [`DESIGN.md`](DESIGN.md)）：
 
-1. **真眼（实时感知 + WebGPU 3D 直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema **`47/47/47`** 零违例）+ 嘉立创专业版伴生扩展 **`.eext v4.0.0`**（[`extension/`](extension/README.md)）+ **真机 WebGPU 4 视角 3D 实拍（`review_3d: VERIFIED`）**。
+1. **真眼（实时感知 + WebGPU 3D 直连）**：`47` 个精简 stdio MCP 工具（OpenAI / Anthropic / Gemini Schema **`47/47/47`** 零违例）+ 嘉立创专业版伴生扩展 **`.eext v4.0.1`**（[`extension/`](extension/README.md)）+ **真机 WebGPU 4 视角 3D 实拍（`review_3d: VERIFIED`）**。
 2. **真尺（19 模式确定性 CAD 制图尺子）**：原理图侧 `sch-compose` / `eda_sch_compose` 实现 0-Token 紧凑中文 `carbon-a4` 模块排布与声明式 `links`；PCB 侧 `pcb-ruler` / `eda_pcb_ruler` 提供 `place_array`、`place_relative`、`via_pockets`、`qfn_escape`、`diff_pair`、`diff_bundle`、`bga_fanout`、`corridor`、`bus_river`、`power_fanout`、`via_fence`、`prune_redundant`、`gloss`、`bundle_inspect` 及 Wave 7.8 新增 `rounded45_pair`、`round_tune`、`check_channels`、`near_fanout`、`return_stitch`。
 3. **铁闸（四重硬门禁 + 三态裁决不造假）**：原理图 `G_SCH1..19` → PCB `P1..P26`（`--strict-3d` 100% 3D 标准化 + 独立 `STRING` `S4` + 白框防粘连 + 双面可焊性/高件焊接阴影 + 1:1 原生 `11.8 mil` 清障对齐）→ RS-274X/Excellon 实铜矢量 LVS 与回流走廊（需可选 `geometry` 依赖）→ 嘉立创专业版原生 `sch-drc` / `pcb-drc` 重铺铜验收。所有检查统一输出 **`PASS / FAIL / UNMEASURED`（退出码 `0 / 1 / 2`）** 与输入哈希证据链，离线通过绝不自动授予投板放行权限（详规见 [W0–W1](docs/W01_VERIFICATION.md) · [W2 实铜 LVS](docs/W02_ARTWORK_LVS.md) · [W3 原生制造包](docs/W03_NATIVE_VERIFICATION.md) · [W4 SPICE](docs/W04_SPICE_VERIFICATION.md) · [W5 候选对照](docs/W05_CANDIDATE_OPTIMIZER.md) · [W6 模块契约](docs/W06_MODULE_CONTRACTS.md)）。
 
@@ -47,7 +48,7 @@
 ## 一、30 秒零门槛上手（按需选一条路径）
 
 ### 路径 A：免 Python · 10 秒体验伴生扩展（推荐硬件工程师）
-1. 直接下载 Release 成品：[**`agent-eda-flow-companion-4.0.0.eext`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext)（`275 KB`，默认纯离线、零外网权限即用）。
+1. 直接下载 Release 成品：[**`agent-eda-flow-companion-4.0.1.eext`**](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext)（`288 KB`，默认纯离线、零外网权限即用；已修复 DRC 分组树误计与 132 条常用基础库三态核验）。
 2. 在嘉立创 EDA 专业版点击 **`高级(A) → 扩展管理器(E) → 导入`** 选择 `.eext`，右侧停靠即用（选件透视 + 高亮同网 + 一键体检标红 + 22 套叠层阻抗 + 离线电源树 & `board_pins.h`）。
 3. **甚至不用装客户端**：直接用浏览器打开仓内 [`extension/iframe/index.html`](extension/iframe/index.html)，点击 **「试玩示例板」** 即可体验全部 5 大离线工作台。
 
@@ -237,11 +238,11 @@ uv run agent-eda plugin scaffold my-check --target-dir .agent-eda/plugins       
 
 ## 四、伴生扩展、开源硬件手册、CI 门禁与坦诚边界
 
-- **嘉立创 EDA 专业版伴生扩展（`.eext v4.0.0`）**：完整说明见 [`extension/README.md`](extension/README.md)，本地构建：`uv run python scripts/build_extension.py`（输出 `extension/dist/agent-eda-flow-companion-4.0.0.eext`）。
+- **嘉立创 EDA 专业版伴生扩展（`.eext v4.0.1`）**：完整说明见 [`extension/README.md`](extension/README.md)，本地构建：`uv run python scripts/build_extension.py`（输出 `extension/dist/agent-eda-flow-companion-4.0.1.eext`）。
 - **开源硬件工程与四层板 EMC 实战宝典（16 篇手册 + Agent Skill）**：仓根标准化 Skill 见 [`SKILL.md`](SKILL.md)，完整中文红线与 16 篇手册见 [`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)（`SCH-00..07` + `PCB-01..06` + [布局布线工作流](skills/agent-eda-flow/references/pcb-design-workflow.md) + [官方资料索引](skills/agent-eda-flow/references/pcb-design-sources.md)）。
 - **双平台质量门禁（[`.github/workflows/ci.yml`](.github/workflows/ci.yml) · Ubuntu + Windows）**：
   - `uv run ruff check src tests evals scripts packaging/pyinstaller_entry.py`：**`All checks passed!`**
-  - `uv run pytest -q`：**`748 passed, 2 skipped, 0 failed`**（`750` 总用例；双平台 CI 含 Ubuntu + Windows）
+  - `uv run pytest -q`：**`777 passed, 2 skipped, 0 failed`**（`779` 总用例；双平台 CI 含 Ubuntu + Windows）
   - `(cd vendor/easyeda-eprj3 && npm test)`：`smoke.js` **`153/153`** · `dfm.js` **`90/90`**（[`vendor/easyeda-eprj3`](vendor/easyeda-eprj3)）
   - `validate-schemas`：**`47/47/47`** · `deterministic-mcp`：**`6/6 PASS`** · `AGENTS.md`：`7,444 B`（`<= 8,192 B`）
 

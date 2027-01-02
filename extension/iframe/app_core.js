@@ -1,4 +1,4 @@
-/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v4.0.0)
+/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v4.0.1)
  * Author: Jeason Liu · GitHub: @linxi27667
  * Works both inside EasyEDA Pro iframe (`window.AgentEdaCore`) and Node.js tests (`module.exports`).
  * Zero external dependencies, zero network calls.
@@ -993,7 +993,7 @@
     const headerLines = [
       "/**",
       " * @file board_pins.h",
-      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v4.0.0",
+      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v4.0.1",
       " * @mcu   " + mcuDesignator + " (" + (mcuName || "MCU") + ")",
       " */",
       "#ifndef " + guard,
@@ -1521,7 +1521,7 @@
   function buildStudioCanvasSnapshot(info) {
     const src = info && typeof info === "object" ? info : {};
     return {
-      source: "easyeda-pro-companion-v4.0.0",
+      source: "easyeda-pro-companion-v4.0.1",
       doc: src.doc || "unknown",
       document_type: src.documentType || null,
       copper_layers: Number(src.copperLayers || 0) || null,
@@ -1828,6 +1828,324 @@
   }
 
   // -------------------------------------------------------------------------
+  // 10b. EasyEDA Pro V4 DRC Normalization & Honest 3-State BOM Library Classifier
+  // -------------------------------------------------------------------------
+  function _isDrcGroupNode(node) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+    const hasChildArr = Array.isArray(node.list) || Array.isArray(node.children) || Array.isArray(node.errors) || Array.isArray(node.items) || Array.isArray(node.violations);
+    if (hasChildArr) return true;
+    const hasViolationLeaf = Boolean(
+      node.errorType || node.ruleName || node.obj1 || node.obj2 || node.obj1Type || node.obj2Type ||
+      node.explanation || node.position || node.errorString || node.message || node.detail ||
+      Number.isFinite(Number(node.minDistance)) || Number.isFinite(Number(node.clearance))
+    );
+    return Boolean(!hasViolationLeaf && (node.name || node.category) && (node.count != null));
+  }
+
+  function _extractDrcLeaves(node, inheritedGroup, outLeaves, groupSummaries) {
+    if (node == null) return;
+    if (Array.isArray(node)) {
+      for (const item of node) _extractDrcLeaves(item, inheritedGroup, outLeaves, groupSummaries);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const grpName = String(node.name || node.category || inheritedGroup || "").trim();
+    const childArrays = [node.list, node.children, node.errors, node.items, node.violations].filter(Array.isArray);
+    if (childArrays.length) {
+      let leafBefore = outLeaves.length;
+      for (const arr of childArrays) {
+        _extractDrcLeaves(arr, grpName || inheritedGroup, outLeaves, groupSummaries);
+      }
+      const added = outLeaves.length - leafBefore;
+      const declaredCount = Number(node.count);
+      if (added === 0 && Number.isFinite(declaredCount) && declaredCount > 0) {
+        groupSummaries.push({ name: grpName || "DRC", count: declaredCount });
+      }
+      return;
+    }
+    if (_isDrcGroupNode(node)) {
+      const declaredCount = Math.max(0, Number(node.count) || 0);
+      if (declaredCount > 0 || grpName) {
+        groupSummaries.push({ name: grpName || "DRC", count: declaredCount });
+      }
+      return;
+    }
+    outLeaves.push({ raw: node, groupName: inheritedGroup || "" });
+  }
+
+  function _classifyDrcLeaf(item) {
+    const v = (item && item.raw) || {};
+    const grp = String((item && item.groupName) || "").trim();
+    const ruleName = String(v.ruleName || v.rule || "").trim();
+    const errorType = String(v.errorType || v.type || "").trim();
+    const obj1Type = String(v.obj1Type || "").trim();
+    const obj2Type = String(v.obj2Type || "").trim();
+    const obj1 = String(v.obj1 || "").trim();
+    const obj2 = String(v.obj2 || "").trim();
+
+    const posObj = (v.position && typeof v.position === "object")
+      ? v.position
+      : ((v.pos && typeof v.pos === "object") ? v.pos : null);
+    const xRaw = posObj ? posObj.x : v.x;
+    const yRaw = posObj ? posObj.y : v.y;
+    const x = (xRaw !== undefined && xRaw !== null && xRaw !== "" && Number.isFinite(Number(xRaw))) ? Number(xRaw) : undefined;
+    const y = (yRaw !== undefined && yRaw !== null && yRaw !== "" && Number.isFinite(Number(yRaw))) ? Number(yRaw) : undefined;
+
+    const expStr = (v.explanation && typeof v.explanation === "object")
+      ? String(v.explanation.str || v.explanation.message || "").trim()
+      : (typeof v.explanation === "string" ? v.explanation.trim() : "");
+    const directMsg = String(v.errorString || v.message || v.detail || expStr || "").trim();
+
+    const minD = Number(v.minDistance);
+    const clr = Number(v.clearance);
+    const distNote = (Number.isFinite(minD) && Number.isFinite(clr))
+      ? ("实测 " + minD.toFixed(3) + "mm < 规则 " + clr.toFixed(3) + "mm")
+      : (Number.isFinite(minD) ? ("实测间距 " + minD.toFixed(3) + "mm") : "");
+    const objPair = (obj1Type || obj2Type)
+      ? ((obj1Type || "?") + "↔" + (obj2Type || "?"))
+      : ((obj1 || obj2) ? [obj1, obj2].filter(Boolean).join(" ↔ ") : "");
+
+    const isDeviceDevice = obj1Type.toLowerCase() === "device" && obj2Type.toLowerCase() === "device";
+    const metaText = [errorType, ruleName, grp, directMsg].join(" ");
+    const isCourtyardHint = Boolean(
+      (isDeviceDevice && /(?:other\s*spacing|courtyard|assembly|component|body|3d|silkscreen|封装|外框|丝印)/i.test(metaText)) ||
+      /(?:courtyard|assembly\s*clearance|component\s*outline|3d\s*body)/i.test(ruleName + " " + errorType)
+    );
+    const isSilkHint = Boolean(
+      !isCourtyardHint &&
+      /(?:silkscreen|silk\s*to\s*pad|silk\s*to\s*silk|丝印)/i.test(ruleName + " " + errorType) &&
+      !/(?:short|unrouted|connection|netlist|copper|track|pad\s*to\s*pad|via)/i.test(errorType)
+    );
+
+    const rule = ruleName || errorType || grp || "DRC";
+    if (isCourtyardHint) {
+      const target = [errorType || "Other Spacing", objPair || "Device↔Device"].filter(Boolean).join(" · ");
+      const parts = ["封装外框/Courtyard 间距提示（非铜间距）"];
+      if (distNote) parts.push(distNote);
+      else if (directMsg) parts.push(directMsg);
+      return {
+        category: "courtyard_advisory",
+        sev: "WARN",
+        dim: "装配",
+        rule,
+        target,
+        msg: parts.join(" · ").slice(0, 140),
+        x, y,
+        errorType, obj1Type, obj2Type,
+      };
+    }
+    if (isSilkHint) {
+      const target = [errorType || ruleName || "Silkscreen", objPair].filter(Boolean).join(" · ");
+      const parts = [directMsg || "丝印间距/压盘提示"];
+      if (distNote && !parts[0].includes("mm")) parts.push(distNote);
+      return {
+        category: "silk_advisory",
+        sev: "WARN",
+        dim: "丝印",
+        rule,
+        target,
+        msg: parts.join(" · ").slice(0, 140),
+        x, y,
+        errorType, obj1Type, obj2Type,
+      };
+    }
+
+    const target = [errorType || ruleName || grp || "DRC", objPair].filter(Boolean).join(" · ");
+    const msgParts = [];
+    if (directMsg) msgParts.push(directMsg);
+    else if (grp && grp !== target) msgParts.push(grp);
+    if (distNote && (!directMsg || !directMsg.includes("mm"))) msgParts.push(distNote);
+    if (!msgParts.length) msgParts.push(rule + " 规则违规");
+    return {
+      category: "copper_error",
+      sev: "ERROR",
+      dim: "DRC",
+      rule,
+      target,
+      msg: msgParts.join(" · ").slice(0, 140),
+      x, y,
+      errorType, obj1Type, obj2Type,
+    };
+  }
+
+  function normalizePcbDrcResult(rawResult, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const gatePassed = o.gatePassed === true ? true : (o.gatePassed === false ? false : null);
+    if (gatePassed === true && (!Array.isArray(rawResult) || rawResult.length === 0)) {
+      return {
+        gatePassed: true,
+        totalViolations: 0,
+        copperErrorCount: 0,
+        advisoryWarningCount: 0,
+        courtyardWarningCount: 0,
+        silkWarningCount: 0,
+        groupCount: 0,
+        summaryOnly: false,
+        copperErrors: [],
+        advisoryWarnings: [],
+        findings: [],
+      };
+    }
+
+    const topGroups = Array.isArray(rawResult) ? rawResult.filter(_isDrcGroupNode).length : 0;
+    const leaves = [];
+    const groupSummaries = [];
+    _extractDrcLeaves(rawResult, "", leaves, groupSummaries);
+
+    const copperErrors = [];
+    const advisoryWarnings = [];
+    let courtyardWarningCount = 0;
+    let silkWarningCount = 0;
+    for (const lf of leaves) {
+      const cls = _classifyDrcLeaf(lf);
+      if (cls.category === "copper_error") {
+        copperErrors.push(cls);
+      } else {
+        advisoryWarnings.push(cls);
+        if (cls.category === "courtyard_advisory") courtyardWarningCount += 1;
+        else if (cls.category === "silk_advisory") silkWarningCount += 1;
+      }
+    }
+
+    let summaryOnly = false;
+    let extraSummaryCount = 0;
+    const summaryFindings = [];
+    if (leaves.length === 0 && groupSummaries.length > 0) {
+      summaryOnly = true;
+      for (const gs of groupSummaries) {
+        const cnt = Math.max(1, Number(gs.count) || 0);
+        extraSummaryCount += cnt;
+        summaryFindings.push({
+          sev: "ERROR",
+          dim: "DRC",
+          rule: gs.name || "DRC",
+          target: (gs.name || "DRC") + "（" + (gs.count > 0 ? gs.count + " 条" : "分组摘要") + "）",
+          msg: "客户端仅返回 DRC 分组摘要，请在嘉立创 DRC 面板展开核查具体违例明细",
+        });
+      }
+    } else if (leaves.length === 0 && gatePassed === false) {
+      summaryOnly = true;
+      extraSummaryCount = 1;
+      summaryFindings.push({
+        sev: "ERROR",
+        dim: "DRC",
+        rule: "DRC",
+        target: "原生 DRC 门禁未通过",
+        msg: "pcb_Drc.check 布尔门禁返回 false，请在嘉立创 DRC 面板查看具体违例",
+      });
+    }
+
+    const findings = [];
+    for (const ce of copperErrors.slice(0, 20)) findings.push(ce);
+    if (copperErrors.length > 20) {
+      findings.push({
+        sev: "ERROR",
+        dim: "DRC",
+        rule: "DRC",
+        target: "其余 " + (copperErrors.length - 20) + " 条铜/电气 DRC 报错",
+        msg: "共检出 " + copperErrors.length + " 条铜/电气违规，列表仅展示前 20 条",
+      });
+    }
+    for (const sf of summaryFindings) findings.push(sf);
+
+    if (courtyardWarningCount > 0) {
+      const firstCy = advisoryWarnings.find((w) => w.category === "courtyard_advisory");
+      findings.push({
+        sev: "WARN",
+        dim: "装配",
+        rule: (firstCy && firstCy.rule) || "Other Spacing",
+        target: courtyardWarningCount + " 条封装外框/Courtyard 间距提示",
+        msg: "Device↔Device 封装外框相交（非铜间距错误，不计为铜短路/间距 ERROR）；" + (firstCy ? firstCy.msg : "请核实装配间隙"),
+        x: firstCy && firstCy.x,
+        y: firstCy && firstCy.y,
+      });
+      for (const cy of advisoryWarnings.filter((w) => w.category === "courtyard_advisory").slice(0, 6)) {
+        findings.push(cy);
+      }
+    }
+    for (const sw of advisoryWarnings.filter((w) => w.category === "silk_advisory").slice(0, 6)) {
+      findings.push(sw);
+    }
+
+    const copperErrorCount = copperErrors.length + extraSummaryCount;
+    const advisoryWarningCount = advisoryWarnings.length;
+    return {
+      gatePassed: gatePassed !== null ? gatePassed : (copperErrorCount === 0 && advisoryWarningCount === 0),
+      totalViolations: copperErrorCount + advisoryWarningCount,
+      copperErrorCount,
+      advisoryWarningCount,
+      courtyardWarningCount,
+      silkWarningCount,
+      groupCount: topGroups,
+      summaryOnly,
+      copperErrors,
+      advisoryWarnings,
+      findings,
+    };
+  }
+
+  function classifyBomBasicLibrary(comps, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const basicSet = new Set(
+      (Array.isArray(o.basicParts) ? o.basicParts : [])
+        .map((bp) => String((bp && bp.lcsc) || bp || "").trim().toUpperCase())
+        .filter(Boolean)
+    );
+    (Array.isArray(o.extraBasicLcscs) ? o.extraBasicLcscs : []).forEach((c) => {
+      const s = String(c || "").trim().toUpperCase();
+      if (s) basicSet.add(s);
+    });
+    const confirmedExtSet = new Set(
+      (Array.isArray(o.confirmedExtendedParts) ? o.confirmedExtendedParts : [])
+        .map((ep) => String((ep && ep.lcsc) || ep || "").trim().toUpperCase())
+        .filter(Boolean)
+    );
+
+    const basicKinds = new Set();
+    const confirmedExtendedKinds = new Set();
+    const unverifiedPassiveKinds = new Set();
+    const unverifiedRefsByLcsc = new Map();
+
+    for (const c of (Array.isArray(comps) ? comps : [])) {
+      if (!c || typeof c !== "object") continue;
+      const lcsc = String(c.lcsc || c.supplierId || "").trim().toUpperCase();
+      const des = String(c.designator || "").trim().toUpperCase();
+      const libType = String(c.libraryType || c.jlcpcbLibraryType || "").trim().toLowerCase();
+      if (!lcsc || !/^C\d{3,12}$/.test(lcsc)) continue;
+
+      const isExplicitBasic = libType === "basic" || libType === "基础库" || c.isBasic === true;
+      const isExplicitExt = libType === "extended" || libType === "扩展库" || c.isExtended === true || confirmedExtSet.has(lcsc);
+
+      if (basicSet.has(lcsc) || isExplicitBasic) {
+        basicKinds.add(lcsc);
+        continue;
+      }
+      if (isExplicitExt) {
+        if (/^(R|C|L|D|LED)\d+/.test(des) || !des) confirmedExtendedKinds.add(lcsc);
+        continue;
+      }
+      if (/^(R|C|D)\d+/.test(des)) {
+        unverifiedPassiveKinds.add(lcsc);
+        if (!unverifiedRefsByLcsc.has(lcsc)) unverifiedRefsByLcsc.set(lcsc, []);
+        if (des) unverifiedRefsByLcsc.get(lcsc).push(des);
+      }
+    }
+
+    const unverifiedSample = Array.from(unverifiedPassiveKinds).slice(0, 6).map((lcsc) => {
+      const refs = (unverifiedRefsByLcsc.get(lcsc) || []).slice(0, 2);
+      return refs.length ? (lcsc + "(" + refs.join("/") + ")") : lcsc;
+    });
+
+    return {
+      snapshotSize: basicSet.size,
+      basicKinds: Array.from(basicKinds),
+      confirmedExtendedKinds: Array.from(confirmedExtendedKinds),
+      unverifiedPassiveKinds: Array.from(unverifiedPassiveKinds),
+      unverifiedSample,
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // 11. 6-Axis Board Health Cockpit Scorer, Radar SVG & Offline HTML Report
   // -------------------------------------------------------------------------
   function clampScore(v) {
@@ -1853,7 +2171,7 @@
     const schHwWarnings = Math.max(0, Number(m.schHwWarnings) || 0);
     const missingLcscCount = Math.max(0, Number(m.missingLcscCount) || 0);
 
-    const dfm = clampScore(100 - dfmErrors * 22 - dfmWarnings * 5);
+    const dfm = clampScore(100 - dfmErrors * 22 - Math.min(20, dfmWarnings * 2));
     const bomRmb = bomSavableKinds * 20;
     const microviaRmb = paidViaCount > 0 ? 50 : 0;
     const cost = clampScore(100 - Math.min(45, bomSavableKinds * 8) - (paidViaCount > 0 ? 18 : 0) - (over100mm ? 12 : 0));
@@ -1979,7 +2297,7 @@
     const rowsHtml = findings.length
       ? findings.map((f) => {
         const sev = String(f.sev || "WARN").toUpperCase();
-        const sevCls = sev === "ERROR" ? "err" : (sev === "PASS" ? "ok" : "warn");
+        const sevCls = sev === "ERROR" ? "err" : (sev === "PASS" ? "ok" : (sev === "INFO" ? "info" : "warn"));
         return (
           "<tr>" +
           '<td><span class="tag ' + sevCls + '">' + escXml(sev) + "</span></td>" +
@@ -1991,6 +2309,11 @@
         );
       }).join("")
       : '<tr><td colspan="5" style="color:#15803D;font-weight:600;">未检出阻断错误或警告项。</td></tr>';
+
+    const basicSnapCount = Number(summary.basicPartCount || rd.basicPartCount || 0);
+    const bomNote = basicSnapCount > 0
+      ? ("仅统计已确认扩展库；内置离线快照覆盖 " + basicSnapCount + " 条常用基础库，未收录料号标为待核验且不计入误估，请以嘉立创下单页为准")
+      : "仅统计已确认扩展库，未收录料号标为待核验，以嘉立创下单页实时判定为准";
 
     const dimCells = (health.dimensions || []).map((d) =>
       "<tr><td>" + escXml(d.label) + '</td><td class="mono" style="text-align:right;font-weight:700;">' + escXml(d.score) + " / 100</td></tr>"
@@ -2019,6 +2342,7 @@
       ".tag{display:inline-block;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;border:1px solid #E4E4E7}" +
       ".tag.err{color:#DC2626;background:#FEF2F2;border-color:#FECACA}" +
       ".tag.warn{color:#B45309;background:#FFFBEB;border-color:#FDE68A}" +
+      ".tag.info{color:#1D4ED8;background:#EFF6FF;border-color:#BFDBFE}" +
       ".tag.ok{color:#15803D;background:#F0FDF4;border-color:#BBF7D0}" +
       ".foot{margin-top:24px;padding-top:12px;border-top:1px solid #E4E4E7;display:flex;justify-content:space-between;font-size:11.5px;color:#71717A}" +
       "@media print{body{background:#FFFFFF}.page{margin:0;border:none;border-radius:0;max-width:none;padding:16px}}" +
@@ -2037,13 +2361,13 @@
       "</div></div>" +
       "<h2 style='font-size:14px;margin:18px 0 6px;'>成本节省估算明细</h2>" +
       "<table><thead><tr><th>省费项</th><th>估算金额</th><th>依据</th></tr></thead><tbody>" +
-      "<tr><td>SMT 基础库替代</td><td class='mono'>¥" + escXml(savings.bomRmb) + "</td><td>按扩展库换料费 ¥20/种估算</td></tr>" +
+      "<tr><td>SMT 基础库替代</td><td class='mono'>¥" + escXml(savings.bomRmb) + "</td><td>" + escXml(bomNote) + "</td></tr>" +
       "<tr><td>收费微孔改免费孔</td><td class='mono'>¥" + escXml(savings.microviaRmb) + "</td><td>小于 12/20 mil 微孔升级为 24.2/12.1 mil</td></tr>" +
       "<tr><td><strong>合计预计节省</strong></td><td class='mono'><strong>¥" + escXml(savings.totalRmb) + "</strong></td><td>仅供参考，以嘉立创实时计价为准</td></tr>" +
       "</tbody></table>" +
       "<h2 style='font-size:14px;margin:18px 0 6px;'>体检问题明细（共 " + findings.length + " 项）</h2>" +
       "<table><thead><tr><th>级别</th><th>维度</th><th>规则</th><th>目标</th><th>说明与建议</th></tr></thead><tbody>" + rowsHtml + "</tbody></table>" +
-      "<div class='foot'><span>AgentEDA-Flow Companion v4.0.0 · Jeason Liu (@linxi27667) · MIT</span>" +
+      "<div class='foot'><span>AgentEDA-Flow Companion v4.0.1 · Jeason Liu (@linxi27667) · MIT</span>" +
       "<span class='mono'>github.com/linxi27667/agent-eda-flow</span></div>" +
       "</div></body></html>"
     );
@@ -4147,13 +4471,17 @@
 
     let bomBadge = "未标 LCSC 料号";
     let bomTone = "neutral";
+    const libType = String(rawItem.libraryType || rawItem.jlcpcbLibraryType || "").trim().toLowerCase();
     if (/^C\d{3,12}$/.test(lcsc)) {
-      if (basicSet.has(lcsc)) {
+      if (basicSet.has(lcsc) || libType === "basic" || libType === "基础库" || rawItem.isBasic === true) {
         bomBadge = "基础库免换料费";
         bomTone = "pass";
-      } else {
-        bomBadge = /^(R|C|L|D|LED)\d+$/.test(des) ? "扩展库阻容可换省¥20" : "扩展库 (" + lcsc + ")";
+      } else if (libType === "extended" || libType === "扩展库" || rawItem.isExtended === true) {
+        bomBadge = /^(R|C|L|D|LED)\d+$/.test(des) ? "扩展库阻容可换基础库" : "扩展库 (" + lcsc + ")";
         bomTone = /^(R|C|L|D|LED)\d+$/.test(des) ? "warn" : "neutral";
+      } else {
+        bomBadge = "未收录·待下单页核验 (" + lcsc + ")";
+        bomTone = "neutral";
       }
     }
 
@@ -4499,6 +4827,8 @@
     calcDiffMicrostripZdiff,
     calcIpc2152Metrics,
     renderStackupCrossSectionSvg,
+    normalizePcbDrcResult,
+    classifyBomBasicLibrary,
     computeBoardHealthScore,
     renderHealthRadarSvg,
     generateHealthReportHtml,

@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
 version = "4.0.0"
-description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的零黑盒自主画板与物理验证 MCP 平台 (v4.0.0 · Wave 7.8): 47 MCP 工具 + 19 模式确定性 PCB 制图尺子 + 伴生扩展 v4.0.0 + 实铜矢量 LVS / 原生 DRC 闭环签核"
+description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的零黑盒自主画板与物理验证 MCP 平台 (Wave 8.0): 47 MCP 工具 + 19 模式确定性 PCB 制图尺子 + 热拔插能力总线与仿真 + 嘉立创打样省钱体检 + 伴生扩展 v4.0.1 + 实铜矢量 LVS / 原生 DRC 闭环签核"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -1,7 +1,8 @@
-# 评委 3 分钟一键验收指南（AgentEDA-Flow `v4.0.0`）
+# 评委 3 分钟一键验收指南（AgentEDA-Flow `v4.0.1` · `Wave 8.0`）
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛` ｜ **赛道**：工具生态赛道（插件 / CLI / SDK / MCP） ｜ **协议**：MIT 开源  
-> **一句话定位**：物理移除 `70,820` 行黑盒自动求解器，以 **「真眼（47 MCP + `.eext v4.0.0` 伴生扩展 + WebGPU 3D）· 真尺（19 模式确定性 CAD 尺子）· 铁闸（`G_SCH1..19` / `P1..P26` / 实铜 LVS / 原生 `0-DRC`）」** 让 AI 在嘉立创 EDA 专业版中自主画出 6 层 254 器件 0-DRC 复杂板。
+> **完整 4K60 演示视频**：[B 站 `BV1YB2YzEEdY`（04:15 实机全流程 + 评委异常处理复现）](https://www.bilibili.com/video/BV1YB2YzEEdY/) ｜ **在线交互展台**：[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)  
+> **一句话定位**：物理移除 `70,820` 行黑盒自动求解器，以 **「真眼（47 MCP + `.eext v4.0.1` 伴生扩展 + WebGPU 3D）· 真尺（19 模式确定性 CAD 尺子）· 铁闸（`G_SCH1..19` / `P1..P26` / `fab-cost` 省钱体检 / 实铜 LVS / 原生 `0-DRC`）」** 让 AI 在嘉立创 EDA 专业版中自主画出 6 层 254 器件 0-DRC 复杂板。
 
 ---
 
@@ -55,15 +56,16 @@ uv run agent-eda init-mcp --client all
 
 ---
 
-## 2. 立项目标验收表 & 双平台 748 项绿灯直链
+## 2. 立项目标验收表 & 双平台 777 项绿灯直链
 
 - **立项目标逐项验收表（G1–G12 全对照）**：[`ACCEPTANCE.md`](../ACCEPTANCE.md)
 - **GitHub Actions 双平台 CI（Ubuntu + Windows 全绿）**：[Actions Workflow (`ci.yml`)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 - **多模型 Schema 与真实 API 实测台账**：[`evals/RESULTS.md`](../evals/RESULTS.md)
+- **6 块真实 4L–6L 旗舰板打样省钱压测报告（5/5 光绘包与 `.eprj3` 0 漂移）**：[`evals/FAB_COST_BENCHMARK.md`](../evals/FAB_COST_BENCHMARK.md)
 
 | 质量门禁项 | 实测结果 | 本地复现命令 |
 | :--- | :--- | :--- |
-| **双平台全量单测 & 集成测** | **`748 passed, 2 skipped, 0 failed`**（`750` 总用例） | `uv run pytest -q` |
+| **双平台全量单测 & 集成测** | **`777 passed, 2 skipped, 0 failed`**（`779` 总用例） | `uv run pytest -q` |
 | **代码静态检查** | **`All checks passed!`**（0 警告） | `uv run ruff check src tests evals scripts packaging/pyinstaller_entry.py` |
 | **内置官方 `easyeda-eprj3`** | `smoke.js` **`153/153`** · `dfm.js` **`90/90`**（0 外部运行依赖） | `(cd vendor/easyeda-eprj3 && npm test)` |
 | **47 MCP 三端 Schema & 任务卡** | OpenAI / Anthropic / Gemini **`47/47/47`** · **`6/6 PASS`** | `uv run python evals/multi_model_bench.py --mode validate-schemas` |
@@ -86,9 +88,9 @@ uv run agent-eda init-mcp --client all
 
 ---
 
-## 4. `.eext v4.0.0` 伴生扩展 30 秒离线实测指引（免 Python · 零权限）
+## 4. `.eext v4.0.1` 伴生扩展 30 秒离线实测指引（免 Python · 零权限）
 
-1. **直接下载 Release 成品**：[`agent-eda-flow-companion-4.0.0.eext`](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.0/agent-eda-flow-companion-4.0.0.eext)（`275 KB`）或本地现编 `uv run python scripts/build_extension.py`。
+1. **直接下载 Release 成品**：[`agent-eda-flow-companion-4.0.1.eext`](https://github.com/linxi27667/agent-eda-flow/releases/download/v4.0.1/agent-eda-flow-companion-4.0.1.eext)（`288 KB`；含 Issue #1 修复：DRC 分组树递归展平与 `Device↔Device` Courtyard 准确分级、132 条常用基础库快照与未知料号 `INFO` 零误报口径）或本地现编 `uv run python scripts/build_extension.py`。
 2. **两种零门槛体验方式**：
    - **嘉立创 EDA 专业版实机**：打开顶部菜单 `高级(A) → 扩展管理器(E) → 导入` 选择 `.eext`，右侧 `410px` 无遮罩停靠即用（默认纯离线，无需勾选「允许外部交互」）。
    - **免装客户端浏览器预览**：直接用 Chrome / Edge 打开仓内 [`extension/iframe/index.html`](../extension/iframe/index.html)，点击 **「试玩示例板」** 即可体验全部 5 大离线工作台。
@@ -102,7 +104,8 @@ uv run agent-eda init-mcp --client all
 
 ## 5. 演示视频、高燃动图与在线交互展台入口
 
+- **B 站 4K60 完整演示视频（含实机双零 DRC + 异常处理与复现说明）**：[https://www.bilibili.com/video/BV1YB2YzEEdY/](https://www.bilibili.com/video/BV1YB2YzEEdY/)
 - **在线交互展台（支持多层走线缩放、3D 标准化前后对比滑块 & 离线 iBOM）**：[https://linxi27667.github.io/agent-eda-flow/](https://linxi27667.github.io/agent-eda-flow/)
-- **Release v4.0.0 完整发布页**：[https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.0](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.0)
+- **Release v4.0.1 完整发布页**：[https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.1](https://github.com/linxi27667/agent-eda-flow/releases/tag/v4.0.1)
 - **15 秒项目精华循环动图（独立 `media` 分支）**：[hero_demo.webp](https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/hero_demo.webp) ｜ [4:3 高清封面 cover_hero.jpg](https://raw.githubusercontent.com/linxi27667/agent-eda-flow/media/cover_hero.jpg)
 - **视频讲解脚本与工程路径图**：[`docs/DEMO_SCRIPT.md`](DEMO_SCRIPT.md) · [`docs/AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md) · [`docs/PLUGIN_AND_BASE_CHARTER.md`](PLUGIN_AND_BASE_CHARTER.md)

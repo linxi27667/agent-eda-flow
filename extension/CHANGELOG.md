@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0.1 (2027-01-02)
+
+- **修复 Issue #1（DRC 分组树误计 & Courtyard 外框误标为铜间距 ERROR）**：一键体检先校布尔门禁 `pcb_Drc.check(false, false, false)`，有违规时优先调用 `pcb_Drc.checkDetailed()` 并对 `check(false, false, true)` 分组树递归展平叶子节点，绝不把顶层分组数当错误总数；准确识别 `Device↔Device` 封装外框 / Courtyard 提示（归类 `WARN / 装配`、展示真实 `minDistance / clearance` 与坐标，不再误标为铜 `Clearance Error` 也不拉低投板就绪分）。
+- **修复 Issue #1（基础库快照扩容 & 未知料号三态防误报）**：`build_extension.py` 合并 `standard_parts.json` 与 `jlcpcb_basic_parts.json`（补充 `C23212`、`C23179`、`C19666` 等高频基础库料号，离线快照扩至 140+ 条）；未收录于离线快照的阻容/二极管料号改标为 `INFO（未收录·待嘉立创下单页实时核验）`，**不扣健康分、不虚估换料费**，选中件透视卡与 HTML 报告同步标明快照条数与校验口径。
+
 ## 4.0.0 (2026-12-25)
 
 - **重新定位为「零配置离线工具箱 + 隐形立创库反向 RPC 桥 + 引擎同步传送门」**：默认首页切换为「离线工具」，零 Python、零 API Key、零外网请求即可使用一键体检/画布标红/安全修复、22 套叠层阻抗写规则、缝合地孔/禁铺区/排针标脚与原理图 `board_pins.h` 导出。

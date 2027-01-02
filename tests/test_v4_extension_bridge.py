@@ -23,13 +23,14 @@ def test_v4_extension_build_manifest_and_attribution() -> None:
     )
     report = json.loads(proc.stdout)
     assert report["ok"] is True, report
-    assert report["version"] == "4.0.0"
+    assert report["version"] == "4.0.1"
+    assert (report.get("basic_part_count") or 0) >= 120
 
     eext = Path(report["archive"])
     assert eext.is_file()
     with zipfile.ZipFile(eext, "r") as zf:
         manifest = json.loads(zf.read("extension.json").decode("utf-8"))
-        assert manifest["version"] == "4.0.0"
+        assert manifest["version"] == "4.0.1"
         assert manifest["publisher"] == "linxi27667"
         assert "Jeason Liu" in manifest["description"]
         idx_js = zf.read("dist/index.js").decode("utf-8")
@@ -72,7 +73,7 @@ def test_v4_extension_core_loopback_and_action_helpers() -> None:
         "assert.deepEqual(act.params.refs, ['U1','R2']);"
         "assert.equal(core.normalizeStudioBridgeAction({action:'eval_js'}).ok, false);"
         "const snap = core.buildStudioCanvasSnapshot({doc:'PCB1', componentCount:42, copperLayers:6, liveDrcCount:0});"
-        "assert.equal(snap.source, 'easyeda-pro-companion-v4.0.0');"
+        "assert.equal(snap.source, 'easyeda-pro-companion-v4.0.1');"
         "assert.equal(snap.component_count, 42);"
         "console.log('CORE_BRIDGE_OK');"
     )
@@ -368,3 +369,80 @@ def test_v42_selection_inspector_micro_calcs_setup_and_sample_mode() -> None:
     )
     assert ps_run.returncode == 0, f"setup.ps1 failed:\n{ps_run.stdout}\n{ps_run.stderr}"
     assert "DRY-RUN" in ps_run.stdout
+
+
+def test_v401_issue1_drc_grouping_courtyard_and_honest_basic_parts() -> None:
+    """Regression for GitHub Issue #1: flatten DRC group trees, separate Device<->Device courtyard warnings, and prevent false BOM extended-part penalties."""
+    # Ensure catalog_data.js is rebuilt with merged standard_parts + jlcpcb_basic_parts
+    subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "build_extension.py")],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    script = (
+        "const assert = require('node:assert/strict');"
+        "const fs = require('node:fs');"
+        "const vm = require('node:vm');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        "const sandbox = { window: {} };"
+        f"vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_DIR / 'iframe' / 'catalog_data.js'))}, 'utf8'), sandbox);"
+        "const catalog = sandbox.window.AGENT_EDA_CATALOG;"
+        "assert.ok(catalog.basicPartCount >= 120, 'expected >=120 merged basic parts, got ' + catalog.basicPartCount);"
+        "const basicSet = new Set(catalog.basicParts.map(p => p.lcsc));"
+        "for (const code of ['C23212', 'C23179', 'C19666', 'C14663', 'C25804']) {"
+        "  assert.ok(basicSet.has(code), 'missing verified JLCPCB basic part ' + code);"
+        "}"
+        # 1. Grouped tree from check(false, false, true) containing 7 Device<->Device Other Spacing courtyard warnings
+        "const courtyardLeaf = (x, y, minD) => ({errorType:'Other Spacing', ruleName:'Default', obj1Type:'Device', obj2Type:'Device', obj1:'R1', obj2:'C1', position:{x, y}, minDistance:minD, clearance:0.3937});"
+        "const groupedTree = [{name:'Clearance Error', count:7, list:[{name:'Other Spacing', count:7, list:["
+        "  courtyardLeaf(36.81, 16.12, 0.3167), courtyardLeaf(44.11, 16.54, 0), courtyardLeaf(12.87, 5.28, 0.3216),"
+        "  courtyardLeaf(40.84, 16.54, 0), courtyardLeaf(68.82, 16.19, 0), courtyardLeaf(51.79, 17.47, 0), courtyardLeaf(36.85, 16.12, 0)"
+        "]}]}];"
+        "const normGroup = core.normalizePcbDrcResult(groupedTree, {gatePassed: false});"
+        "assert.equal(normGroup.copperErrorCount, 0, 'Device<->Device courtyard warnings must not count as copper DRC errors');"
+        "assert.equal(normGroup.courtyardWarningCount, 7);"
+        "assert.equal(normGroup.advisoryWarningCount, 7);"
+        "assert.equal(normGroup.totalViolations, 7);"
+        "assert.ok(!normGroup.findings.some(f => f.sev === 'ERROR'), 'no ERROR findings for courtyard-only violations');"
+        "assert.ok(normGroup.findings[0].msg.includes('非铜间距'));"
+        # 2. Mixed checkDetailed() flat list: 7 courtyard + 1 genuine Track<->Pad copper clearance error
+        "const mixedDetailed = ["
+        "  courtyardLeaf(36.81, 16.12, 0.3167),"
+        "  {errorType:'Track to Pad', ruleName:'Clearance', obj1Type:'Track', obj2Type:'Pad', obj1:'NET1', obj2:'U1.2', position:{x:10.5, y:20.2}, minDistance:0.08, clearance:0.127}"
+        "];"
+        "const normMixed = core.normalizePcbDrcResult(mixedDetailed, {gatePassed: false});"
+        "assert.equal(normMixed.copperErrorCount, 1);"
+        "assert.equal(normMixed.courtyardWarningCount, 1);"
+        "assert.ok(normMixed.copperErrors[0].msg.includes('0.080mm'));"
+        "assert.equal(normMixed.copperErrors[0].x, 10.5);"
+        # 3. Boolean gate pass = true yields 0 violations
+        "const normPass = core.normalizePcbDrcResult([], {gatePassed: true});"
+        "assert.equal(normPass.copperErrorCount, 0);"
+        "assert.equal(normPass.totalViolations, 0);"
+        # 4. Honest 3-state BOM classification (C23212/C23179/C19666 basic, C9900004127 unverified INFO, not false ¥80)
+        "const bomCls = core.classifyBomBasicLibrary(["
+        "  {designator:'R1', lcsc:'C23212'}, {designator:'R21', lcsc:'C23179'}, {designator:'C1', lcsc:'C19666'},"
+        "  {designator:'D1', lcsc:'C9900004127'}, {designator:'R99', lcsc:'C99999999', libraryType:'Extended'}"
+        "], {basicParts: catalog.basicParts});"
+        "assert.deepEqual(bomCls.basicKinds.sort(), ['C19666', 'C23179', 'C23212']);"
+        "assert.deepEqual(bomCls.unverifiedPassiveKinds, ['C9900004127']);"
+        "assert.deepEqual(bomCls.confirmedExtendedKinds, ['C99999999']);"
+        # 5. Board with 7 courtyard warnings + 1 unverified passive keeps readiness=100, savings=0, grade A
+        "const score = core.computeBoardHealthScore({dfmErrors: normGroup.copperErrorCount, dfmWarnings: normGroup.advisoryWarningCount, bomSavableKinds: 0});"
+        "assert.equal(score.dimensions.find(d => d.key === 'readiness').score, 100);"
+        "assert.equal(score.savings.totalRmb, 0);"
+        "assert.ok(score.score >= 95, 'expected score >=95, got ' + score.score);"
+        # 6. Selection inspector does not falsely flag unknown LCSC as extended part
+        "const selUnk = core.inspectSelectedPrimitive({kind:'component', designator:'D1', lcsc:'C9900004127', layer:1}, {basicParts: catalog.basicParts});"
+        "assert.equal(selUnk.bomTone, 'neutral');"
+        "assert.ok(selUnk.bomBadge.includes('待下单页核验'));"
+        # 7. HTML report supports INFO badge and snapshot disclaimer
+        "const repHtml = core.generateHealthReportHtml({docName:'REPPO_R2', health:score, boardSummary:{outline:'77×35mm', layers:2, components:72, basicPartCount:catalog.basicPartCount}, findings:[{sev:'INFO', dim:'BOM', rule:'-', target:'1 种待核验', msg:'以嘉立创下单页为准'}]});"
+        "assert.ok(repHtml.includes('tag info') && repHtml.includes('v4.0.1') && repHtml.includes(String(catalog.basicPartCount)));"
+        "console.log('ISSUE1_REGRESSION_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "ISSUE1_REGRESSION_OK" in proc.stdout

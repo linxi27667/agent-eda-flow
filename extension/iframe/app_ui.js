@@ -1,11 +1,11 @@
-/* AgentEDA-Flow Floating AI Hardware Copilot Controller (v4.0.0)
+/* AgentEDA-Flow Floating AI Hardware Copilot Controller (v4.0.1)
  * Author: Jeason Liu · GitHub: @linxi27667 (https://github.com/linxi27667/agent-eda-flow)
  * Pure offline vanilla JS, zero external CDNs. External LLM requests fire only when configured & sent by user.
  */
 (function () {
   "use strict";
 
-  const CATALOG = window.AGENT_EDA_CATALOG || { version: "4.0.0", stackups: [], basicParts: [] };
+  const CATALOG = window.AGENT_EDA_CATALOG || { version: "4.0.1", stackups: [], basicParts: [] };
   const Core = window.AgentEdaCore;
   const EDA = (typeof window !== "undefined" && (window.eda || (window.parent && window.parent.eda))) || null;
 
@@ -2172,7 +2172,8 @@
     if (!guard.ok) return { ok: false, code: guard.code, message: guard.error, error: guard.error };
 
     const { bbox, comps } = await readPcbOutlineAndComps();
-    let drcErrors = [];
+    let drcGatePassed = null;
+    let rawDrc = [];
     let paidVias = [];
     let totalVias = 0;
     let upsideDownSilks = [];
@@ -2181,11 +2182,24 @@
     try { layers = Number(await EDA.pcb_Layer.getTheNumberOfCopperLayers()) || 2; } catch (_e) {}
     const viaLimits = Core.getViaRuleLimits(layers);
     try {
-      if (EDA.pcb_Drc && typeof EDA.pcb_Drc.check === "function") {
-        const res = await EDA.pcb_Drc.check(false, false, true);
-        if (Array.isArray(res)) drcErrors = res;
+      if (EDA.pcb_Drc) {
+        if (typeof EDA.pcb_Drc.check === "function") {
+          const gate = await EDA.pcb_Drc.check(false, false, false);
+          if (typeof gate === "boolean") drcGatePassed = gate;
+        }
+        if (drcGatePassed !== true) {
+          if (typeof EDA.pcb_Drc.checkDetailed === "function") {
+            const det = await EDA.pcb_Drc.checkDetailed();
+            if (Array.isArray(det) && det.length) rawDrc = det;
+          }
+          if (!rawDrc.length && typeof EDA.pcb_Drc.check === "function") {
+            const res = await EDA.pcb_Drc.check(false, false, true);
+            if (Array.isArray(res)) rawDrc = res;
+          }
+        }
       }
     } catch (_e) {}
+    const drcNorm = Core.normalizePcbDrcResult(rawDrc, { gatePassed: drcGatePassed });
     try {
       if (EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.getAll === "function") {
         const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
@@ -2227,35 +2241,32 @@
       }
     } catch (_e) {}
 
-    const basicLcscs = new Set((CATALOG.basicParts || []).map((p) => String(p.lcsc || "").toUpperCase()));
-    const extKinds = new Set();
+    const bomInput = [];
     if (includeBom !== false) {
       for (const c of comps) {
         const sid = String(safeGet(c, "getState_SupplierId", "supplierId", "") || "").toUpperCase();
         const des = String(safeGet(c, "getState_Designator", "designator", "") || "").toUpperCase();
-        if (sid && /^(R|C|D)\d+/.test(des) && !basicLcscs.has(sid)) extKinds.add(sid);
+        const libType = String(safeGet(c, "getState_LibraryType", "libraryType", "") || "").trim();
+        if (sid) bomInput.push({ lcsc: sid, designator: des, libraryType: libType });
       }
     }
+    const bomClass = Core.classifyBomBasicLibrary(bomInput, { basicParts: CATALOG.basicParts || [] });
 
     const wMm = bbox ? Math.round(((bbox.maxX - bbox.minX) * 0.0254) * 10) / 10 : 0;
     const hMm = bbox ? Math.round(((bbox.maxY - bbox.minY) * 0.0254) * 10) / 10 : 0;
     const overFreeSize = wMm > 100.5 || hMm > 100.5;
     const health = Core.computeBoardHealthScore({
-      dfmErrors: drcErrors.length,
+      dfmErrors: drcNorm.copperErrorCount,
+      dfmWarnings: drcNorm.advisoryWarningCount,
       paidViaCount: paidVias.length,
       silkUpsideDown: upsideDownSilks.length,
-      bomSavableKinds: extKinds.size,
+      bomSavableKinds: bomClass.confirmedExtendedKinds.length,
       over100mm: overFreeSize,
     });
 
     const findings = [];
-    for (const e of drcErrors.slice(0, 20)) {
-      findings.push({
-        sev: "ERROR", dim: "DRC",
-        target: String((e && (e.name || e.rule || e.type)) || "DRC"),
-        msg: String((e && (e.errorString || e.message || e.detail)) || "设计规则报错").slice(0, 110),
-        x: e && Number(e.x), y: e && Number(e.y),
-      });
+    for (const df of drcNorm.findings) {
+      findings.push(df);
     }
     if (paidVias.length) {
       findings.push({
@@ -2274,7 +2285,23 @@
       });
     }
     if (overFreeSize) findings.push({ sev: "WARN", dim: "打样", target: wMm + "×" + hMm + "mm", msg: "板框超出 100×100mm 免费打样范围" });
-    if (extKinds.size) findings.push({ sev: "WARN", dim: "BOM", target: extKinds.size + " 种扩展库", msg: "阻容/二极管可考虑换立创基础库，预计可省约 ¥" + (extKinds.size * 20) });
+    if (bomClass.confirmedExtendedKinds.length) {
+      findings.push({
+        sev: "WARN",
+        dim: "BOM",
+        target: bomClass.confirmedExtendedKinds.length + " 种已确认扩展库",
+        msg: "阻容/二极管可考虑换立创基础库，预计可省约 ¥" + (bomClass.confirmedExtendedKinds.length * 20) + "（具体以嘉立创下单页实时计价为准）",
+      });
+    }
+    if (bomClass.unverifiedPassiveKinds.length) {
+      const sampleTxt = bomClass.unverifiedSample.length ? ("含 " + bomClass.unverifiedSample.join(", ")) : "";
+      findings.push({
+        sev: "INFO",
+        dim: "BOM",
+        target: bomClass.unverifiedPassiveKinds.length + " 种阻容未在离线快照内（待核验）",
+        msg: "内置常用基础库快照共 " + bomClass.snapshotSize + " 条" + (sampleTxt ? "，" + sampleTxt : "") + "；未收录不代表扩展库，不扣分不虚估省费，请以嘉立创下单页实时判定为准",
+      });
+    }
 
     // Offline pre-route congestion scan (100% standalone, zero Studio dependency)
     try {
@@ -2308,13 +2335,25 @@
       docName: guard.state.docName, layers,
       outlineMm: wMm && hMm ? (wMm + "×" + hMm + "mm") : "未知",
       componentCount: comps.length, totalVias, paidVias, upsideDownSilks,
-      drcCount: drcErrors.length, extBomKinds: extKinds.size, overFreeSize, health, findings,
+      drcCount: drcNorm.copperErrorCount,
+      drcAdvisoryCount: drcNorm.advisoryWarningCount,
+      drcCourtyardCount: drcNorm.courtyardWarningCount,
+      extBomKinds: bomClass.confirmedExtendedKinds.length,
+      unverifiedBomKinds: bomClass.unverifiedPassiveKinds.length,
+      basicPartCount: bomClass.snapshotSize,
+      overFreeSize, health, findings,
     };
     renderToolsAuditUi(lastAuditState);
     return {
       ok: true, doc: guard.state.docName, layers, outline_mm: lastAuditState.outlineMm,
-      component_count: comps.length, drc_errors: drcErrors.length, paid_vias: paidVias.length,
-      upside_down_silks: upsideDownSilks.length, ext_bom_kinds_savable: extKinds.size,
+      component_count: comps.length,
+      drc_errors: drcNorm.copperErrorCount,
+      drc_advisory_warnings: drcNorm.advisoryWarningCount,
+      drc_courtyard_warnings: drcNorm.courtyardWarningCount,
+      paid_vias: paidVias.length,
+      upside_down_silks: upsideDownSilks.length,
+      ext_bom_kinds_savable: bomClass.confirmedExtendedKinds.length,
+      unverified_bom_kinds: bomClass.unverifiedPassiveKinds.length,
       health_score: health.score, grade: health.grade, savings_rmb: health.savings.totalRmb,
       findings: findings.slice(0, 12),
     };
@@ -3663,9 +3702,9 @@
         ui.collapseTrace();
         ui.setMarkdown(
           "### 离线体检结果：**" + aud.health_score + " 分 (" + aud.grade + ")**\n" +
-          "- DRC 报错：**" + aud.drc_errors + "** 项\n" +
+          "- 铜/电气 DRC 报错：**" + aud.drc_errors + "** 项" + (aud.drc_advisory_warnings ? (" · 封装外框/丝印提示：**" + aud.drc_advisory_warnings + "** 项") : "") + "\n" +
           "- 收费微孔：**" + aud.paid_vias + "** 个 · 倒置丝印：**" + aud.upside_down_silks + "** 处\n" +
-          "- 可换基础库：**" + aud.ext_bom_kinds_savable + "** 种（预计省 **¥" + aud.savings_rmb + "**）\n\n" +
+          "- 已确认扩展库可省：**" + aud.ext_bom_kinds_savable + "** 种（预计省 **¥" + aud.savings_rmb + "**）" + (aud.unverified_bom_kinds ? (" · 另有 **" + aud.unverified_bom_kinds + "** 种阻容未在离线快照内，需以嘉立创下单页为准") : "") + "\n\n" +
           fixDetail
         );
         ui.setActions({ undoEntry, showBackHome: true });
@@ -4438,7 +4477,7 @@
       el("toolScore").textContent = st.health.grade;
       el("toolScore").className = "kpi-val " + cls;
       el("toolSavings").textContent = "¥" + st.health.savings.totalRmb;
-      el("toolIssues").textContent = String(st.drcCount + st.paidVias.length + st.upsideDownSilks.length);
+      el("toolIssues").textContent = String(st.drcCount + (st.drcAdvisoryCount || 0) + st.paidVias.length + st.upsideDownSilks.length);
       if (radar) radar.innerHTML = Core.renderHealthRadarSvg(st.health);
     }
 
@@ -4447,7 +4486,7 @@
       list.innerHTML = '<div class="finding-row"><span><span class="sev-tag sev-pass">PASS</span>未发现 DRC / 收费微孔 / 倒置丝印问题。</span></div>';
     } else {
       list.innerHTML = st.findings.map((f, idx) => {
-        const tagCls = f.sev === "ERROR" ? "sev-error" : (f.sev === "WARN" ? "sev-warn" : "sev-pass");
+        const tagCls = f.sev === "ERROR" ? "sev-error" : (f.sev === "WARN" ? "sev-warn" : (f.sev === "INFO" ? "sev-info" : "sev-pass"));
         const canLoc = Number.isFinite(Number(f.x)) && Number.isFinite(Number(f.y));
         return '<div class="finding-row"><span><span class="sev-tag ' + tagCls + '">' + esc(f.dim) + "</span>" + esc(f.target + " · " + f.msg) + "</span>" +
           (canLoc ? '<button class="mini-btn" type="button" data-loc-idx="' + idx + '">定位</button>' : "") + "</div>";
@@ -4468,7 +4507,8 @@
     const res = await runFullPcbAudit(true);
     if (!res.ok) { n.className = "notice warn"; n.textContent = res.message || "请先打开 PCB 文档。"; return; }
     n.className = "notice " + (res.drc_errors ? "warn" : "ok");
-    n.textContent = "体检完成：评分 " + res.health_score + " (" + res.grade + ")，DRC 报错 " + res.drc_errors + " 项，收费孔 " + res.paid_vias + " 个，倒置丝印 " + res.upside_down_silks + " 处。";
+    const advTxt = res.drc_advisory_warnings ? ("，封装外框/丝印提示 " + res.drc_advisory_warnings + " 项") : "";
+    n.textContent = "体检完成：评分 " + res.health_score + " (" + res.grade + ")，铜/电气 DRC 报错 " + res.drc_errors + " 项" + advTxt + "，收费孔 " + res.paid_vias + " 个，倒置丝印 " + res.upside_down_silks + " 处。";
     await refreshBoardCtxBar();
   });
 
@@ -4486,7 +4526,7 @@
     if (!lastAuditState || !lastAuditState.health) { toast("请先点击「一键体检」"); return; }
     const html = Core.generateHealthReportHtml({
       docName: lastAuditState.docName, health: lastAuditState.health,
-      boardSummary: { outline: lastAuditState.outlineMm, layers: lastAuditState.layers, components: lastAuditState.componentCount },
+      boardSummary: { outline: lastAuditState.outlineMm, layers: lastAuditState.layers, components: lastAuditState.componentCount, basicPartCount: lastAuditState.basicPartCount || (CATALOG.basicParts || []).length },
       findings: lastAuditState.findings,
     });
     await saveTextFile(html, (lastAuditState.docName || "board") + "_health_report.html", "text/html;charset=utf-8");

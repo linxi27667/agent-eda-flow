@@ -1,4 +1,4 @@
-# AgentEDA-Flow 硬件工具箱 & 引擎桥（EasyEDA Pro v4.0.0）
+# AgentEDA-Flow 硬件工具箱 & 引擎桥（EasyEDA Pro v4.0.1）
 
 Author: **Jeason Liu** · GitHub: **@linxi27667**  
 Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
@@ -28,7 +28,7 @@ Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
 
 ## 3. 安装与权限说明
 
-- 在嘉立创 EDA 专业版顶部菜单打开「高级(A) → 扩展管理器(E) → 导入」，选择 `agent-eda-flow-companion-4.0.0.eext`。
+- 在嘉立创 EDA 专业版顶部菜单打开「高级(A) → 扩展管理器(E) → 导入」，选择 `agent-eda-flow-companion-4.0.1.eext`。
 - **菜单入口位置提示（EasyEDA Pro V4.1.128）**：默认勾选「在顶部菜单栏展示」时，插件入口位于顶部菜单栏 `帮助(H)` / `设置(I)` 右侧或最右 `⌄` 折叠箭头内；若习惯从 `高级(A)` 菜单下打开，可在「高级(A) → 扩展管理器(E) → 已安装 → 配置」中关闭「在顶部菜单栏展示」。
 - 离线工具箱无需开启外部交互；如需连接本机 Studio（`127.0.0.1`）启用立创库反向 RPC 与 `.epro2` 同步，请在「已安装 → AgentEDA-Flow → 配置」勾选「允许外部交互」。
 - **升级提示（EasyEDA Pro V4.1.128）**：覆盖导入 `.eext` 可能会重置扩展权限开关或本地配置，建议升级时先「卸载」旧版再重新「导入」。

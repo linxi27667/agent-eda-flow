@@ -1,4 +1,4 @@
-// EasyEDA Pro IIFE Runtime Bundle (`edaEsbuildExportName`) — AgentEDA-Flow Companion v4.0.0
+// EasyEDA Pro IIFE Runtime Bundle (`edaEsbuildExportName`) — AgentEDA-Flow Companion v4.0.1
 // Author: Jeason Liu · GitHub: @linxi27667 (https://github.com/linxi27667/agent-eda-flow)
 var edaEsbuildExportName = (() => {
   "use strict";
@@ -110,7 +110,7 @@ var edaEsbuildExportName = (() => {
 
   async function about() {
     const msg = [
-      "AgentEDA-Flow 硬件工具箱与引擎桥 v4.0.0 (MIT)",
+      "AgentEDA-Flow 硬件工具箱与引擎桥 v4.0.1 (MIT)",
       "Author: Jeason Liu · GitHub: @linxi27667",
       "GitHub: https://github.com/linxi27667/agent-eda-flow",
       "",
@@ -120,7 +120,7 @@ var edaEsbuildExportName = (() => {
     if (typeof eda !== "undefined" && eda.sys_Dialog && typeof eda.sys_Dialog.showInformationMessage === "function") {
       eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 硬件工具箱与引擎桥");
     } else if (typeof eda !== "undefined" && eda.sys_ToastMessage && typeof eda.sys_ToastMessage.showMessage === "function") {
-      eda.sys_ToastMessage.showMessage("AgentEDA-Flow v4.0.0 (MIT) · @linxi27667");
+      eda.sys_ToastMessage.showMessage("AgentEDA-Flow v4.0.1 (MIT) · @linxi27667");
     }
   }
 
